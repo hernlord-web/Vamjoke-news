@@ -32,6 +32,11 @@ set(CMAKE_CXX_FLAGS_PROFILE "${CMAKE_CXX_FLAGS_RELEASE}")
 # Use Unicode for all projects.
 add_definitions(-DUNICODE -D_UNICODE)
 
+# Newer MSVC toolchains (VS 2022 17.14+/VS 18) reject the deprecated
+# <experimental/coroutine> header that flutter_local_notifications_windows uses
+# through C++/WinRT. Must be set before any add_subdirectory so plugins see it.
+add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+
 # Compilation settings that should be applied to most targets.
 #
 # Be cautious about adding new options here, as plugins use this function by
@@ -106,10 +111,6 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
-
-# Newer MSVC toolchains reject the deprecated <experimental/coroutine> header
-# that flutter_local_notifications_windows still uses; silence that hard error.
-add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
 
 # llama.cpp runtime DLLs used by the on-device GGUF engine. They live in a
 # `runtime` folder next to the executable, which is where the app looks for them.
