@@ -106,3 +106,9 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# llama.cpp runtime DLLs used by the on-device GGUF engine. They live in a
+# `runtime` folder next to the executable, which is where the app looks for them.
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/runtime/"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}/runtime"
+  COMPONENT Runtime)
