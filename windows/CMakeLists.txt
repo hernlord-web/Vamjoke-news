@@ -107,6 +107,10 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
 
+# Newer MSVC toolchains reject the deprecated <experimental/coroutine> header
+# that flutter_local_notifications_windows still uses; silence that hard error.
+add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+
 # llama.cpp runtime DLLs used by the on-device GGUF engine. They live in a
 # `runtime` folder next to the executable, which is where the app looks for them.
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/runtime/"
