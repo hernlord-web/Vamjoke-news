@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:vamjoke_news/domain.dart';
 import 'package:vamjoke_news/store.dart';
 
 void main() {
@@ -182,6 +184,126 @@ void main() {
     expect(store.chat.last['content'], 'Local server');
     expect(seen.last.headers['Authorization'], isNull);
     expect(seen.last.headers['Accept'], 'text/event-stream');
+    store.disposeResources();
+  });
+
+  test('manual sync (bypass) refetches fresh feeds and clears the stuck guard', () async {
+    var hits = 0;
+    final client = MockClient((request) async {
+      hits++;
+      return http.Response(
+        '''<?xml version="1.0"?><rss version="2.0"><channel><title>T</title><item><title>Story $hits</title><link>https://news.test/s$hits</link><description>Body</description><pubDate>${DateTime.now().toUtc().toIso8601String()}</pubDate></item></channel></rss>''',
+        200,
+      );
+    });
+    final docs = await Directory.systemTemp.createTemp('vamjoke-docs-');
+    addTearDown(() async {
+      if (await docs.exists()) await docs.delete(recursive: true);
+    });
+    final store = AppStore(support: dir, documents: docs, testHttp: client);
+    await store.init();
+    for (final t in store.topics) {
+      if (t.enabled) store.toggleTopic(t.name);
+    }
+    for (final f in List.of(store.feeds)) {
+      store.removeFeed(f.url);
+    }
+    store.addFeed('My news', 'https://news.test/feed.xml', 'Local AI');
+    await store.sync();
+    final first = hits;
+    expect(first, greaterThanOrEqualTo(1));
+    // A normal sync inside the 8h cache window does not hit the network...
+    await store.sync();
+    expect(hits, first);
+    // ...but the Sync button (bypass) always fetches fresh content.
+    await store.sync(bypass: true);
+    expect(hits, first + 1);
+    expect(store.status, contains('Synced'));
+    expect(store.busy, isFalse);
+    // A leftover busy flag from a hung sync older than 3 minutes is ignored
+    // (a recent one still blocks the button, as intended).
+    store.busy = true;
+    await store.sync(bypass: true);
+    expect(hits, first + 1);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(store.status, contains('Synced'));
+    expect(store.busy, isTrue, reason: 'recent busy keeps the guard');
+    store.busy = false;
+    store.disposeResources();
+  });
+
+  test('chat sends only the question, horizon brief and chess use the configured model', () async {
+    final bodies = <Map<String, dynamic>>[];
+    final client = MockClient((request) async {
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      bodies.add(body);
+      final prompt = ((body['messages'] as List).last)['content'] as String;
+      String reply = 'ok';
+      if (prompt.contains('Position (FEN)')) reply = 'e7e5';
+      if (prompt.contains('Horizon')) reply = 'Today: one story dominates.';
+      if (body['stream'] != true) {
+        return http.Response(
+          jsonEncode({'choices': [{'message': {'role': 'assistant', 'content': reply}}]}),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }
+      return http.Response(
+        'data: {"choices":[{"delta":{"content":"Direct answer"}}]}\n'
+        'data: [DONE]\n',
+        200,
+        headers: {'content-type': 'text/event-stream'},
+      );
+    });
+    final docs = await Directory.systemTemp.createTemp('vamjoke-docs-');
+    addTearDown(() async {
+      if (await docs.exists()) await docs.delete(recursive: true);
+    });
+    final store = AppStore(support: dir, documents: docs, testHttp: client);
+    await store.init();
+    store.updateConfig(
+      provider: 'online',
+      apiUrl: 'https://api.example.test/v1/chat/completions',
+      apiModel: 'm1',
+      apiKey: 'sk-test',
+    );
+    expect(store.aiConfigured, isTrue);
+    store.updateConfig(apiKey: '');
+    expect(store.aiConfigured, isFalse);
+    store.updateConfig(apiKey: 'sk-test');
+
+    // Chat: the newest question is sent on its own, not the whole transcript.
+    await store.sendChat('first question');
+    await store.sendChat('second question');
+    final chatPrompt = ((bodies.last['messages'] as List).last)['content'] as String;
+    expect(chatPrompt, startsWith('second question'));
+    expect(chatPrompt, isNot(contains('first question')));
+    expect(store.chat.last['content'], 'Direct answer');
+
+    // Horizon brief: stored and persisted.
+    final a = Article(
+      id: 'x',
+      url: 'https://news.test/x',
+      title: 'Top story',
+      source: 'news.test',
+      published: DateTime.now(),
+      created: DateTime.now(),
+      topic: 'Local AI',
+      summary: '',
+    );
+    store.articles
+      ..clear()
+      ..add(a);
+    await store.summarizeHorizon();
+    expect(store.horizonBrief, contains('one story dominates'));
+    expect(store.horizonBriefAt, isNotEmpty);
+
+    // Chess: the model's move is matched to the legal list and played.
+    await store.chessMove('e2e4', model: true);
+    expect(store.chessSource, 'model');
+    expect(store.chessLastMove, isNotEmpty);
+    expect(store.chessReply, contains('Model played'));
+    expect(store.busy, isFalse);
     store.disposeResources();
   });
 }

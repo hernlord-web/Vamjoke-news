@@ -279,7 +279,7 @@ class _VamjokeHomeState extends State<VamjokeHome> {
           const SingleActivator(LogicalKeyboardKey.keyK, control: true): () =>
               go(0),
           const SingleActivator(LogicalKeyboardKey.keyR, control: true): () {
-            if (!store.busy) store.sync();
+            if (!store.busy) store.sync(bypass: true);
           },
           const SingleActivator(LogicalKeyboardKey.digit1, control: true): () =>
               go(0),
@@ -806,6 +806,12 @@ class NewsPage extends StatelessWidget {
               ),
               SliverToBoxAdapter(
                 child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 2),
+                  child: _HorizonBrief(store: store),
+                ),
+              ),
+              SliverToBoxAdapter(
+                child: Padding(
                   padding: const EdgeInsets.fromLTRB(24, 23, 24, 13),
                   child: Row(
                     children: [
@@ -1052,9 +1058,147 @@ class _IconButton extends StatelessWidget {
 class _SyncButton extends StatelessWidget {
   const _SyncButton({required this.store});
   final AppStore store;
-  @override Widget build(BuildContext context) => FilledButton.icon(
-    onPressed: store.busy ? null : store.sync, icon: const Icon(Icons.refresh_rounded, size: 17),
+  @override
+  Widget build(BuildContext context) => FilledButton.icon(
+    // A manual sync must always fetch fresh feeds: without bypass a tap
+    // inside the 8-hour cache window appeared to do nothing at all.
+    onPressed: store.busy ? null : () => _manualSync(context, store),
+    icon: const Icon(Icons.refresh_rounded, size: 17),
     label: Text(store.busy ? 'Syncing…' : 'Sync now'));
+}
+
+/// Shows the result of a manual sync so the button always visibly reacts.
+Future<void> _manualSync(BuildContext context, AppStore store) async {
+  await store.sync(bypass: true);
+  if (!context.mounted) return;
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(store.status)));
+}
+
+/// "Your daily horizon": the AI reads the top headlines and writes a short
+/// briefing. Uses the selected GGUF / online model; the button explains itself
+/// when no model is connected yet.
+class _HorizonBrief extends StatelessWidget {
+  const _HorizonBrief({required this.store});
+  final AppStore store;
+  @override
+  Widget build(BuildContext context) {
+    final hasBrief = store.horizonBrief.trim().isNotEmpty;
+    final hasModel = store.aiConfigured;
+    final busy = store.generating;
+    final at = DateTime.tryParse(store.horizonBriefAt);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            cMint(context).withValues(alpha: .13),
+            cPanel(context),
+          ],
+        ),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: cLine(context)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.auto_awesome_outlined,
+                size: 16,
+                color: cMint(context),
+              ),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  'AI HORIZON BRIEF',
+                  style: TextStyle(
+                    fontSize: 10,
+                    letterSpacing: 1.4,
+                    fontWeight: FontWeight.w700,
+                    color: cMint(context),
+                  ),
+                ),
+              ),
+              if (at != null && hasBrief)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: Text(
+                    _ago(at),
+                    style: TextStyle(fontSize: 11, color: cMuted(context)),
+                  ),
+                ),
+              FilledButton.icon(
+                onPressed: busy || !hasModel
+                    ? null
+                    : () => store.summarizeHorizon(),
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 13,
+                    vertical: 8,
+                  ),
+                  minimumSize: const Size(0, 34),
+                  textStyle: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 12,
+                  ),
+                ),
+                icon: busy
+                    ? SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: cBg(context),
+                        ),
+                      )
+                    : const Icon(Icons.auto_awesome_rounded, size: 14),
+                label: Text(
+                  hasBrief ? 'Refresh brief' : 'Brief me with AI',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 9),
+          if (busy && store.streamStatus != null)
+            Text(
+              store.streamStatus!,
+              maxLines: 6,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.6,
+                color: cInk(context),
+              ),
+            )
+          else if (hasBrief)
+            SelectableText(
+              store.horizonBrief,
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.65,
+                color: cInk(context),
+              ),
+            )
+          else
+            Text(
+              hasModel
+                  ? 'Let your model read the top stories and write one short briefing of what matters today.'
+                  : 'Connect a GGUF model or an online API in Settings and your AI will write a short briefing of the top stories here.',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.55,
+                color: cMuted(context),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }
 
 class _EmptyNews extends StatelessWidget {
@@ -1071,7 +1215,7 @@ class _EmptyNews extends StatelessWidget {
       Text(store.status, textAlign: TextAlign.center, style: TextStyle(fontSize: 13, color: cMuted(context), height: 1.6)),
       const SizedBox(height: 17),
       Wrap(alignment: WrapAlignment.center, spacing: 9, runSpacing: 9, children: [
-        FilledButton.icon(onPressed: store.busy ? null : store.sync, icon: const Icon(Icons.refresh_rounded, size: 16), label: const Text('Sync news')),
+        FilledButton.icon(onPressed: store.busy ? null : () => _manualSync(context, store), icon: const Icon(Icons.refresh_rounded, size: 16), label: const Text('Sync news')),
         OutlinedButton.icon(onPressed: onSetup, icon: const Icon(Icons.tune_rounded, size: 16), label: const Text('Topics & sources')),
       ]),
       const SizedBox(height: 13),
@@ -1388,18 +1532,26 @@ class _ChatPageState extends State<ChatPage> {
     final value = preset ?? input.text;
     if (value.trim().isEmpty || store.generating) return;
     input.clear();
-    store.sendChat(value).whenComplete(() {
-      if (!mounted) return;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (scroll.hasClients) {
-          scroll.animateTo(
-            scroll.position.maxScrollExtent,
-            duration: const Duration(milliseconds: 200),
-            curve: Curves.easeOut,
-          );
-        }
-      });
-    });
+    // Make sure the selected model is ready before asking: the model may
+    // have been unloaded while idle, and a first question should load it
+    // instead of failing with "import a model".
+    final ready = store.provider == 'local' && store.activeModel == null
+        ? store.ensureModelReady()
+        : Future<void>.value();
+    ready
+        .then((_) => store.sendChat(value))
+        .whenComplete(() {
+          if (!mounted) return;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (scroll.hasClients) {
+              scroll.animateTo(
+                scroll.position.maxScrollExtent,
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOut,
+              );
+            }
+          });
+        });
   }
 
   @override
@@ -1413,7 +1565,8 @@ class _ChatPageState extends State<ChatPage> {
   Widget build(BuildContext context) {
     final local = store.provider == 'local';
     final canGenerate = local
-        ? store.models.isNotEmpty
+        ? store.activeModel != null ||
+              store.models.where((m) => m.problem == null).isNotEmpty
         : store.apiKey.isNotEmpty &&
               store.apiUrl.isNotEmpty &&
               store.apiModel.isNotEmpty;
@@ -1756,7 +1909,7 @@ class ChessPage extends StatelessWidget {
               child: _Header(
                 title: 'Night chess',
                 subtitle:
-                    'A small game with a long memory. Play against the local engine, with optional GGUF move selection.',
+                    'A small game with a long memory. Your AI model picks the black moves; a tiny built-in engine is the fallback.',
                 icon: Icons.grid_on_rounded,
               ),
             ),
@@ -1791,7 +1944,14 @@ class ChessPage extends StatelessWidget {
                             ),
                             const SizedBox(width: 8),
                             Text(
-                              game.over ? 'Game complete' : 'Engine ready',
+                              game.over
+                                  ? 'Game complete'
+                                  : store.generating
+                                  ? 'Thinking…'
+                                  : store.chessSource == 'model' &&
+                                        store.aiConfigured
+                                  ? 'Model ready'
+                                  : 'Engine ready',
                               style: TextStyle(
                                 color: cMint(context),
                                 fontSize: 12,
@@ -1858,7 +2018,13 @@ class ChessPage extends StatelessWidget {
                                 ),
                               ),
                               const SizedBox(width: 8),
-                              _Tag('CPU', color: cMint(context)),
+                              _Tag(
+                                store.chessSource == 'model' &&
+                                        store.aiConfigured
+                                    ? 'MODEL'
+                                    : 'ENGINE',
+                                color: cMint(context),
+                              ),
                             ],
                           ),
                         ),
@@ -1895,8 +2061,10 @@ class ChessPage extends StatelessWidget {
                         const SizedBox(height: 10),
                         Text(
                           store.provider == 'local' && store.activeModel != null
-                              ? 'Your GGUF model proposes from the legal move list. A tiny bounded minimax verifies the choice, so the board stays playable.'
-                              : 'Built-in minimax handles the engine. Choose a GGUF model in Settings to add local model move selection.',
+                              ? 'Your GGUF model picks each move from the legal move list. If the model cannot answer or suggests something illegal, a small built-in engine plays instead.'
+                              : store.provider == 'online' && store.aiConfigured
+                              ? 'Your online model picks each move from the legal move list. If it cannot answer or suggests something illegal, a small built-in engine plays instead.'
+                              : 'Import a GGUF model or connect an online model in Settings to let the AI pick the moves. Until then a small built-in engine plays.',
                           style: TextStyle(
                             color: cMuted(context),
                             fontSize: 11,
@@ -1951,7 +2119,7 @@ void _showChessHelp(BuildContext context) => showDialog<void>(
         ),
         const SizedBox(height: 12),
         Text(
-          'On-device models may occasionally suggest an invalid move. Vamjoke filters that suggestion and uses its compact chess engine instead.',
+          'The configured AI model picks a move from the list of legal moves. If it suggests something illegal or cannot answer, Vamjoke filters that suggestion and uses its compact built-in engine instead.',
           style: TextStyle(height: 1.6, fontSize: 13, color: cMuted(context)),
         ),
         const SizedBox(height: 12),
@@ -2620,7 +2788,7 @@ class SettingsPage extends StatelessWidget {
                       ),
                       const SizedBox(width: 9),
                       Text(
-                        'VAMJOKE NEWS  /  1.4.1',
+                        'VAMJOKE NEWS  /  1.4.2',
                         style: TextStyle(
                           fontSize: 10,
                           color: cMuted(context),

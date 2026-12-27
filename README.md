@@ -33,6 +33,25 @@ For Windows, the llama.cpp runtime DLL (`windows/runtime/llama.dll`) is copied n
 Signed release builds are attached to [GitHub Releases](https://github.com/hernlord-web/Vamjoke-news/releases):
 an Android APK and a Windows zip/exe.
 
+### 1.4.2
+
+- **News refreshes again.** "Sync now" (and the empty-state Sync button) always
+  fetches fresh feeds instead of silently serving the 8-hour cache, and shows
+  the result in a snackbar. A sync stuck on a flaky network can no longer lock
+  the button for the rest of the session.
+- **Chat with your loaded model.** The chat sends just your question (no
+  growing transcript), and local generation tries the model's chat template,
+  then the built-in family templates, then a bare prompt — so small GGUFs
+  such as Qwen no longer return empty replies. The chat also picks the first
+  usable local model automatically if none is selected yet.
+- **AI Horizon brief.** The home screen has a new "AI horizon brief" card:
+  the configured model (local GGUF or online API) writes a short briefing
+  across today's top stories; it is saved across restarts.
+- **Chess plays with the model.** When an AI model is configured, it picks
+  the black reply from the legal move list; the built-in engine steps in only
+  if the model is unset, fails, or suggests an illegal move. The status badge
+  shows MODEL or ENGINE accordingly.
+
 ### 1.4.1
 
 Android release builds now use the CPU-only llama.cpp runtime. The previous

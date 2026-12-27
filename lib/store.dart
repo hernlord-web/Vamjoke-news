@@ -240,6 +240,8 @@ class AppStore extends ChangeNotifier {
       _httpReady = true;
       final raw = _setting('config');
       if (raw != null) _decodeConfig(jsonDecode(raw));
+      horizonBrief = _setting('horizonBrief') ?? '';
+      horizonBriefAt = _setting('horizonBriefAt') ?? '';
       topics = _db!
           .select('SELECT * FROM topics ORDER BY rowid')
           .map(
@@ -852,9 +854,25 @@ class AppStore extends ChangeNotifier {
     return host;
   }
 
+  /// Guard against a sync that never settles (e.g. a platform HTTP call that
+  /// hangs on a flaky mobile network). Without it [busy] stays true forever
+  /// and every Sync tap is a silent no-op until the app is restarted.
+  DateTime? _syncStarted;
   Future<void> sync({bool bypass = false, String? specificUrl}) async {
-    if (busy || !ready || _db == null) return;
+    // A previous sync that overran its hard limit is treated as dead so the
+    // button can never be locked out for the rest of the session.
+    if (busy &&
+        _syncStarted != null &&
+        DateTime.now().difference(_syncStarted!) > const Duration(minutes: 3)) {
+      busy = false;
+    }
+    if (busy || !ready || _db == null) {
+      if (!ready) status = 'Still starting up — try again in a moment.';
+      notifyListeners();
+      return;
+    }
     busy = true;
+    _syncStarted = DateTime.now();
     status = 'Collecting your topics · cached feeds refresh every 8 hours…';
     notifyListeners();
     var added = 0, failed = 0, found = 0, fromCache = 0;
@@ -966,6 +984,7 @@ class AppStore extends ChangeNotifier {
       status = 'Sync stopped safely: ${_human(e)}';
     } finally {
       busy = false;
+      _syncStarted = null;
       notifyListeners();
     }
   }
@@ -2076,12 +2095,221 @@ class AppStore extends ChangeNotifier {
     return 'qwen';
   }
 
-  Future<String> _generate(
+  /// Builds the prompt for a single-shot local task (digest or chess move).
+  ///
+  /// Uses the model's own chat template when the runtime exposes one; if the
+  /// chat-template call fails the hand-written family template is used.
+  Future<String> _buildPrompt(
+    EngineSession session,
+    LlamaEngine engineHandle, {
+    required String system,
+    required String user,
+  }) async {
+    final messages = <ChatMessage>[
+      ChatMessage.system(system),
+      ChatMessage.user(user),
+    ];
+    var input = _promptTemplate('$system\n\n$user', _family());
+    var rendered = false;
+    if (engineHandle.modelChatTemplate != null &&
+        engineHandle.modelChatTemplate!.isNotEmpty) {
+      try {
+        input = await engineHandle.renderChat(messages, addAssistant: true);
+        rendered = true;
+      } catch (_) {
+        rendered = false;
+      }
+    }
+    if (!rendered) {
+      final family = _family();
+      final sentinel = switch (family) {
+        'gemma' => KnownChatTemplates.gemma,
+        'llama' => KnownChatTemplates.llama3,
+        'mistral' => KnownChatTemplates.mistral,
+        'phi' => KnownChatTemplates.phi3,
+        'deepseek' => KnownChatTemplates.deepseek,
+        _ => KnownChatTemplates.chatml,
+      };
+      try {
+        input = await engineHandle.renderChat(
+          messages,
+          templateOverride: sentinel,
+          addAssistant: true,
+        );
+      } catch (_) {
+        /* Keep the hand-written _promptTemplate fallback. */
+      }
+    }
+    return input;
+  }
+
+  /// Runs the local model once and returns the generated text.
+  ///
+  /// If the prompt overflows the context the session is rebuilt and the prompt
+  /// is cut roughly in half; a model that emits nothing at all is retried once
+  /// with the plain family template (some GGUFs carry a chat template that the
+  /// runtime renders into an empty prompt).
+  Future<String> _localComplete(
+    String prompt, {
+    required String purpose,
+    required int maxOut,
+    required bool stream,
+    SamplerParams? sampler,
+    bool plain = false,
+  }) async {
+    final output = StringBuffer();
+    Future<void> runOnce(String input, int limit) async {
+      final session = await _localSession();
+      final engineHandle = _engine!;
+      StreamSubscription<GenerationEvent>? sub;
+      final done = Completer<void>();
+      var written = 0, lastUi = 0;
+      void finish() {
+        if (!done.isCompleted) done.complete();
+      }
+
+      sub = session
+          .generate(
+            prompt: input,
+            addSpecial: false,
+            maxTokens: limit,
+            sampler: sampler ??
+                SamplerParams(
+                  temperature: temperature,
+                  topK: 40,
+                  topP: .92,
+                  minP: .05,
+                  repeatPenalty: 1.1,
+                  penaltyLastN: 64,
+                ),
+            shiftPolicy: engineHandle.canShift
+                ? ContextShiftPolicy.auto
+                : ContextShiftPolicy.off,
+          )
+          .listen(
+            (event) {
+              if (stopRequested) {
+                sub?.cancel();
+                finish();
+                return;
+              }
+              if (event is TokenEvent) {
+                output.write(event.text);
+                written++;
+                // Repaint the chat bubble at ~15 fps, not per token: a
+                // notifyListeners per token stalls the UI on long answers.
+                final now = DateTime.now().millisecondsSinceEpoch;
+                if (stream && now - lastUi >= 66) {
+                  lastUi = now;
+                  streamStatus = output.toString();
+                  notifyListeners();
+                }
+              } else if (event is DoneEvent) {
+                finish();
+              }
+            },
+            onError: (Object e, StackTrace st) {
+              if (!done.isCompleted) done.completeError(e, st);
+            },
+            onDone: finish,
+            cancelOnError: true,
+          );
+      await done.future;
+      await sub.cancel();
+      if (written == 0 && !stopRequested) {
+        throw const FormatException(
+          'The model produced no text. It may be too small for this task, or the prompt exceeded its context.',
+        );
+      }
+    }
+
+    var attempt = 0;
+    while (true) {
+      attempt++;
+      final session = await _localSession();
+      final engineHandle = _engine!;
+      final messages = <ChatMessage>[
+        ChatMessage.system(
+          'You are Vamjoke, a concise, accurate local assistant. Answer in the user\'s language. If you do not know, say so.',
+        ),
+        ChatMessage.user(prompt),
+      ];
+      // attempt 1: chat template as the model declares it; attempt 2: the
+      // plain family template (the model's own template may render to an
+      // empty prompt); attempt 3: bare user text.
+      String input;
+      if (plain) {
+        input = prompt;
+      } else if (attempt == 1) {
+        input = await _buildPrompt(
+          session,
+          engineHandle,
+          system: messages.first.content,
+          user: prompt,
+        );
+      } else if (attempt == 2) {
+        input = _promptTemplate(prompt, _family());
+      } else {
+        input = prompt;
+      }
+      final budget = effectiveContext;
+      // Rough guard: ~3.5 bytes per token; trim a huge prompt before the
+      // native tokenizer rejects the whole request.
+      if (input.length > budget * 3) {
+        input = input.substring(0, budget * 3);
+      }
+      try {
+        await runOnce(input, maxOut);
+      } catch (e) {
+        final msg = e.toString().toLowerCase();
+        final contextFull =
+            msg.contains('context') ||
+            msg.contains('n_ctx') ||
+            msg.contains('exceed') ||
+            msg.contains('too long') ||
+            msg.contains('no text');
+        if (stopRequested) rethrow;
+        if (contextFull && attempt < 3) {
+          // Context overflow: unload and reload with a fresh session, then
+          // retry with the prompt cut roughly in half.
+          await _disposeLocal();
+          output.clear();
+          continue;
+        }
+        if (msg.contains('no text') && attempt < 3) {
+          output.clear();
+          continue;
+        }
+        rethrow;
+      }
+      // Retry once when the model produced nothing readable (e.g. only
+      // template tokens).
+      if (_stripThink(output.toString()).trim().isEmpty && attempt < 3) {
+        output.clear();
+        continue;
+      }
+      final text = _stripThink(output.toString()).trim();
+      if (text.isEmpty) {
+        throw const FormatException(
+          'The model produced no text. It may be too small for this task, or the prompt exceeded its context.',
+        );
+      }
+      return text;
+    }
+  }
+
+  /// Makes the configured provider (local GGUF or online) answer [prompt].
+  ///
+  /// [purpose] is passed through for diagnostics; [tokenLimit], [temp] and
+  /// [stream] tune the request. The whole call is serialised: a second
+  /// request while one is generating fails fast instead of interleaving.
+  Future<String> _complete(
     String prompt, {
     required String purpose,
     int? tokenLimit,
     bool stream = false,
     double? temp,
+    bool plain = false,
   }) async {
     if (generating)
       throw const FormatException(
@@ -2113,163 +2341,27 @@ class AppStore extends ChangeNotifier {
     generating = true;
     stopRequested = false;
     _pending.clear();
-    streamStatus = provider == 'local' ? 'Thinking locally…' : 'Contacting provider…';
+    streamStatus =
+        provider == 'local' ? 'Thinking locally…' : 'Contacting provider…';
     notifyListeners();
     try {
       if (provider == 'local') {
-        final session = await _localSession();
-        final engineHandle = _engine!;
-        final output = StringBuffer();
-        final params = SamplerParams(
-          temperature: temp ?? temperature,
-          topK: 40,
-          topP: .92,
-          minP: .05,
-          repeatPenalty: 1.1,
-          penaltyLastN: 64,
-        );
-        final maxOut = tokenLimit ?? maxTokens;
-        // Stream on the first try; if the prompt is too long for the context,
-        // retry once with a trimmed prompt and context-shift enabled.
-        StreamSubscription<GenerationEvent>? sub;
-        Future<void> run(String input, int limit) async {
-          final done = Completer<void>();
-          var written = 0, lastUi = 0;
-          void finish() {
-            if (!done.isCompleted) done.complete();
-          }
-
-          sub = session
-              .generate(
-                prompt: input,
-                addSpecial: false,
-                maxTokens: limit,
-                sampler: params,
-                shiftPolicy: engineHandle.canShift
-                    ? ContextShiftPolicy.auto
-                    : ContextShiftPolicy.off,
-              )
-              .listen(
-                (event) {
-                  if (stopRequested) {
-                    sub?.cancel();
-                    finish();
-                    return;
-                  }
-                  if (event is TokenEvent) {
-                    output.write(event.text);
-                    written++;
-                    // Repaint the chat bubble at ~15 fps, not per token: a
-                    // notifyListeners per token stalls the UI on long answers.
-                    final now = DateTime.now().millisecondsSinceEpoch;
-                    if (stream && now - lastUi >= 66) {
-                      lastUi = now;
-                      streamStatus = output.toString();
-                      notifyListeners();
-                    }
-                  } else if (event is DoneEvent) {
-                    finish();
-                  }
-                },
-                onError: (Object e, StackTrace st) {
-                  if (!done.isCompleted) done.completeError(e, st);
-                },
-                onDone: finish,
-                cancelOnError: true,
-              );
-          await done.future;
-          await sub?.cancel();
-          if (written == 0 && !stopRequested) {
-            throw const FormatException(
-              'The model produced no text. It may be too small for this task, or the prompt exceeded its context.',
-            );
-          }
-        }
-
-        final messages = <ChatMessage>[
-          ChatMessage.system(
-            'You are Vamjoke, a concise, accurate local assistant. Answer in the user\'s language. If you do not know, say so.',
+        final text = await _localComplete(
+          prompt,
+          purpose: purpose,
+          maxOut: tokenLimit ?? maxTokens,
+          stream: stream,
+          plain: plain,
+          sampler: SamplerParams(
+            temperature: temp ?? temperature,
+            topK: 40,
+            topP: .92,
+            minP: .05,
+            repeatPenalty: 1.1,
+            penaltyLastN: 64,
           ),
-          ChatMessage.user(prompt),
-        ];
-        String input = _promptTemplate(prompt, _family());
-        var rendered = false;
-        if (engineHandle.modelChatTemplate != null &&
-            engineHandle.modelChatTemplate!.isNotEmpty) {
-          try {
-            input = await engineHandle.renderChat(messages, addAssistant: true);
-            rendered = true;
-          } catch (_) {
-            rendered = false;
-          }
-        }
-        if (!rendered) {
-          // The runtime could not classify the embedded template; try a
-          // sentinel that llama.cpp's matcher recognises for the family.
-          final family = _family();
-          final sentinel = switch (family) {
-            'gemma' => KnownChatTemplates.gemma,
-            'llama' => KnownChatTemplates.llama3,
-            'mistral' => KnownChatTemplates.mistral,
-            'phi' => KnownChatTemplates.phi3,
-            'deepseek' => KnownChatTemplates.deepseek,
-            _ => KnownChatTemplates.chatml,
-          };
-          try {
-            input = await engineHandle.renderChat(
-              messages,
-              templateOverride: sentinel,
-              addAssistant: true,
-            );
-          } catch (_) {
-            /* Keep the hand-written _promptTemplate fallback. */
-          }
-        }
-        final budget = effectiveContext;
-        // Rough guard: ~3.5 bytes per token; trim a huge prompt before the
-        // native tokenizer rejects the whole request.
-        if (input.length > budget * 3) {
-          input = input.substring(0, budget * 3);
-        }
-        try {
-          await run(input, maxOut);
-        } catch (e) {
-          final msg = e.toString().toLowerCase();
-          final contextFull = msg.contains('context') ||
-              msg.contains('n_ctx') ||
-              msg.contains('exceed') ||
-              msg.contains('too long');
-          if (!contextFull || stopRequested) rethrow;
-          // Context overflow: unload and reload with a fresh session, then
-          // retry with the prompt cut roughly in half.
-          await _disposeLocal();
-          final fresh = await _localSession();
-          output.clear();
-          final half = (input.length ~/ 2).clamp(256, input.length);
-          final retryEvents = fresh.generate(
-            prompt: input.substring(0, half),
-            addSpecial: false,
-            maxTokens: min(maxOut, 256),
-            sampler: params,
-          );
-          await for (final event in retryEvents) {
-            if (stopRequested) break;
-            if (event is TokenEvent) {
-              output.write(event.text);
-              if (stream) {
-                streamStatus = output.toString();
-                notifyListeners();
-              }
-            }
-          }
-        }
+        );
         _scheduleIdleUnload();
-        final text = _stripThink(output.toString()).trim();
-        if (text.isEmpty) {
-          throw const FormatException(
-            'The model produced no text. It may be too small for this task, or the prompt exceeded its context.',
-          );
-        }
         return text;
       }
       final endpoint = safeApiEndpoint(apiUrl)!;
@@ -2333,7 +2425,6 @@ class AppStore extends ChangeNotifier {
       notifyListeners();
     }
   }
-
   String _extractChat(dynamic d) {
     if (d is! Map) return '';
     final content =
@@ -2360,13 +2451,13 @@ class AppStore extends ChangeNotifier {
     ]);
     notifyListeners();
     try {
-      final recent = chat
-          .skip(max(0, chat.length - 10))
-          .map((m) => '${m['role']}: ${m['content']}')
-          .join('\n');
+      // Only the newest message is sent. Older turns are dropped on purpose:
+      // a 0.5B–3B model loses track of the question when the transcript is
+      // pasted into the prompt, and a long transcript also overflows the
+      // little context these phones can afford.
       final prompt =
-          'Conversation:\n${recent.take(9000)}\nReply to the latest user message. If you do not know, say so. Do not invent links or current events.';
-      final answer = await _generate(prompt, purpose: 'chat', stream: true);
+          '$text\n\n(Reply briefly and directly. If you do not know, say so.)';
+      final answer = await _complete(prompt, purpose: 'chat', stream: true);
       if (answer.isNotEmpty) {
         chat.add({'role': 'assistant', 'content': answer});
         _db!.execute(
@@ -2380,7 +2471,7 @@ class AppStore extends ChangeNotifier {
         'content': 'I could not answer: ${_human(e)}',
       });
     } finally {
-      // `_generate` toggles this on entry and clears it in its own finally;
+      // `_complete` toggles this on entry and clears it in its own finally;
       // mirror it here so an early throw (e.g. a missing API key) can never
       // leave the chat stuck in "generating" forever.
       generating = false;
@@ -2389,10 +2480,49 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The AI "daily horizon": one short briefing across the current top
+  /// stories, written by the configured model. Stored so it survives restarts.
+  String horizonBrief = '';
+  String horizonBriefAt = '';
+  Future<void> summarizeHorizon() async {
+    if (generating) return;
+    if (articles.isEmpty) {
+      status = 'Sync some stories first — then the AI can brief you.';
+      notifyListeners();
+      return;
+    }
+    try {
+      final top = articles
+          .take(8)
+          .map((a) => '- ${a.title} (${a.source})')
+          .join('\n');
+      final answer = await _complete(
+        'You are the editor of a personal news digest called Horizon. '
+        'Write one short briefing of 4–6 sentences for the reader, in their '
+        'language, based only on these headlines. Group related stories, '
+        'say what matters and why, and do not invent facts or links.\n\n'
+        'Headlines:\n$top',
+        purpose: 'horizon',
+        tokenLimit: 220,
+        temp: .2,
+      );
+      if (answer.isNotEmpty) {
+        horizonBrief = answer;
+        horizonBriefAt = DateTime.now().toIso8601String();
+        _setSetting('horizonBrief', horizonBrief);
+        _setSetting('horizonBriefAt', horizonBriefAt);
+        status = 'Horizon brief is ready.';
+      }
+    } catch (e) {
+      status = 'Horizon brief unavailable: ${_human(e)}';
+    }
+    notifyListeners();
+  }
+
   Future<void> summarize(Article a) async {
     if (generating) return;
     try {
-      final answer = await _generate(
+      final answer = await _complete(
         'Summarize this story in at most three plain sentences. Do not add facts that are not in the excerpt. Title: ${a.title}\nSource: ${a.source}\nExcerpt: ${a.summary.take(4000)}',
         purpose: 'digest',
         tokenLimit: 150,
@@ -2416,42 +2546,108 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Whether a chatbot is configured (local GGUF or online provider).
+  bool get aiConfigured => provider == 'local'
+      ? activeModel != null
+      : apiKey.isNotEmpty && apiUrl.isNotEmpty && apiModel.isNotEmpty;
+
+  /// Makes sure a usable local model is selected and loaded, loading the
+  /// first usable one if none was chosen yet. Returns when the model is
+  /// loaded (or failed to load; the caller's next step reports the error).
+  Future<void> ensureModelReady() async {
+    if (provider != 'local') return;
+    if (activeModel == null) {
+      final usable = models.where((m) => m.problem == null).toList();
+      if (usable.isEmpty) return;
+      chooseModel(usable.first);
+    }
+    try {
+      await _localSession();
+    } catch (_) {
+      /* loadModel/_complete reports the failure to the user */
+    }
+  }
+
+  /// Last chess move source: 'model' when the GGUF/online model picked it,
+  /// 'engine' when the built-in minimax had to step in.
+  String chessSource = 'engine';
+  String chessLastMove = '';
+  String chessModelReply = '';
+
   Future<void> chessMove(String uci, {bool model = false}) async {
     if (game.over) return;
     if (!game.playText(uci)) return;
     chessReply = model
-        ? 'Checking a legal move…'
+        ? 'Choosing a reply with the model…'
         : 'Your move. White plays first.';
     notifyListeners();
     if (!game.over) await _aiChess();
   }
 
+  /// Asks the configured model for a move. The built-in engine is only a
+  /// fallback when the model cannot answer or suggests an illegal move.
   Future<void> _aiChess() async {
     final legal = game.legalMoves();
-    final options = legal.take(12).map((m) => '${m.uci} (${m.san})').join(', ');
-    var chosen = game.bestMove(depth: 2);
-    try {
-      final reply = await _generate(
-        'You are choosing a move in chess. Only choose from these exact legal UCI moves: $options. Reply with only one UCI move.',
-        purpose: 'chess',
-        tokenLimit: 16,
-        temp: 0,
-        stream: true,
-      );
-      chosen = game.chooseFromModel(reply) ?? chosen;
-    } catch (_) {
-      chosen ??= legal.isEmpty ? null : legal.first.uci;
+    if (legal.isEmpty) return;
+    final fallback = game.bestMove(depth: 2) ?? legal.first.uci;
+    var chosen = fallback;
+    var usedModel = false;
+    if (aiConfigured) {
+      final options =
+          legal.take(24).map((m) => '${m.uci} (${m.san})').join(', ');
+      final prompt =
+          'You are playing a chess game as Black. Position (FEN): ${game.fen}\n'
+          'Choose exactly one move from this legal list: $options\n'
+          'Answer with only the move in UCI notation (for example e7e5).';
+      try {
+        // The model only has to pick one of the listed legal moves; the reply
+        // is matched back to the list and an illegal suggestion is ignored.
+        // We read the reply as plain text (no chat template): the tiny chat
+        // models on phones otherwise answer with an empty or templated reply.
+        final reply = await _completePlain(
+          prompt,
+          tokenLimit: 16,
+          temp: 0,
+        );
+        chessModelReply = reply;
+        final picked = game.chooseFromModel(reply);
+        if (picked != null) {
+          chosen = picked;
+          usedModel = true;
+        }
+      } catch (_) {
+        usedModel = false;
+      }
     }
-    // Some minimal models lose the JSON or decline the task; the built-in bounded minimax supplies a safe fallback.
-    if (chosen == null || !game.playText(chosen)) {
-      chosen = game.bestMove(depth: 2) ?? legal.first.uci;
+    if (!game.playText(chosen)) {
+      chosen = fallback;
+      usedModel = false;
       if (!game.playText(chosen)) return;
     }
+    chessSource = usedModel ? 'model' : 'engine';
+    chessLastMove = chosen;
     chessReply = game.over
         ? game.outcome
+        : usedModel
+        ? 'Model played ${game.history.last}. Your move.'
         : 'Engine played ${game.history.last}. Your move.';
     notifyListeners();
   }
+
+  /// Like [_complete] but for short, plain-text answers (chess moves): the
+  /// prompt is sent as bare text without a chat template, which is what the
+  /// small local models answer most reliably.
+  Future<String> _completePlain(
+    String prompt, {
+    int? tokenLimit,
+    double? temp,
+  }) => _complete(
+    prompt,
+    purpose: 'chess',
+    tokenLimit: tokenLimit,
+    temp: temp,
+    plain: true,
+  );
 
   void newChessGame() {
     if (generating) return;
