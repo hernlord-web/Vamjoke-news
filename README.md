@@ -33,6 +33,16 @@ For Windows, the llama.cpp runtime DLL (`windows/runtime/llama.dll`) is copied n
 Signed release builds are attached to [GitHub Releases](https://github.com/hernlord-web/Vamjoke-news/releases):
 an Android APK and a Windows zip/exe.
 
+### 1.5.1
+
+- **Android database actually loads.** In 1.5.0 the SQLite library was still
+  shipped as a Flutter asset and copied into the app's writable folder, which
+  Android 10+ refuses to load — so the app still had no database, feeds, or
+  settings. `libsqlite3.so` is now bundled into the APK's native library
+  folder (`lib/arm64-v8a/`) by a build hook (`hook/build.dart`), alongside
+  `libllama.so`, and opened by name. This fixes startup, news sync, chat and
+  chess on Android.
+
 ### 1.5.0
 
 - **Android crash fixed.** The app no longer fails at launch with
