@@ -9,6 +9,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'chess.dart';
 import 'domain.dart';
+import 'hub.dart';
+import 'hub_shared.dart' show hubAgo;
 import 'store.dart';
 
 /// The interface palette. Dark is the signature "X" look; a light palette is
@@ -602,6 +604,7 @@ class _Header extends StatelessWidget {
                   Flexible(
                     child: Text(
                       title,
+                      maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 29,
@@ -631,7 +634,7 @@ class _Header extends StatelessWidget {
             ],
           ),
         ),
-        if (trailing != null) ...[const SizedBox(width: 15), trailing!],
+        if (trailing != null) ...[const SizedBox(width: 12), trailing!],
       ],
     ),
   );
@@ -734,6 +737,10 @@ class NewsPage extends StatelessWidget {
                             ),
                         ],
                       ),
+                      if (store.showOnboarding) ...[
+                        const SizedBox(height: 16),
+                        _OnboardingCard(store: store),
+                      ],
                       const SizedBox(height: 22),
                       if (narrow)
                         Row(
@@ -756,6 +763,12 @@ class NewsPage extends StatelessWidget {
                             ),
                             const SizedBox(width: 12),
                             _SyncButton(store: store),
+                            const SizedBox(width: 8),
+                            _IconButton(
+                              icon: Icons.dashboard_customize_outlined,
+                              tooltip: 'Newsroom hub',
+                              onTap: () => openHub(context, store),
+                            ),
                             const SizedBox(width: 8),
                             _IconButton(
                               icon: Icons.tune_rounded,
@@ -795,6 +808,13 @@ class NewsPage extends StatelessWidget {
                                 icon: Icons.add,
                                 color: cMint(context),
                                 onTap: onOpenSettings,
+                              ),
+                              const SizedBox(width: 7),
+                              _Pill(
+                                'Hub',
+                                icon: Icons.dashboard_customize_outlined,
+                                color: cViolet(context),
+                                onTap: () => openHub(context, store),
                               ),
                             ],
                           ],
@@ -1009,7 +1029,7 @@ class _ConnectionBadge extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(20),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
           decoration: BoxDecoration(
             color: cPanel(context),
             borderRadius: BorderRadius.circular(20),
@@ -1020,10 +1040,10 @@ class _ConnectionBadge extends StatelessWidget {
             children: [
               Icon(
                 local ? Icons.memory_rounded : Icons.cloud_outlined,
-                size: 14,
+                size: 13,
                 color: local ? cMint(context) : cViolet(context),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 5),
               Flexible(
                 child: Text(
                   text,
@@ -1036,8 +1056,8 @@ class _ConnectionBadge extends StatelessWidget {
                   ),
                 ),
               ),
-              const SizedBox(width: 3),
-              Icon(Icons.expand_more_rounded, size: 15, color: cMuted(context)),
+              const SizedBox(width: 2),
+              Icon(Icons.expand_more_rounded, size: 14, color: cMuted(context)),
             ],
           ),
         ),
@@ -1048,11 +1068,28 @@ class _ConnectionBadge extends StatelessWidget {
 
 class _IconButton extends StatelessWidget {
   const _IconButton({required this.icon, required this.tooltip, this.onTap});
-  final IconData icon; final String tooltip; final VoidCallback? onTap;
-  @override Widget build(BuildContext context) => IconButton(
-    tooltip: tooltip, onPressed: onTap, icon: Icon(icon, size: 19, color: cMuted(context)),
-    style: IconButton.styleFrom(backgroundColor: cPanel(context), side: BorderSide(color: cLine(context)),
-      minimumSize: const Size(44, 44), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))));
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback? onTap;
+  @override
+  Widget build(BuildContext context) => IconButton(
+    tooltip: tooltip,
+    onPressed: onTap,
+    icon: Icon(icon, size: 19, color: cMuted(context)),
+    padding: EdgeInsets.zero,
+    constraints: const BoxConstraints(
+      minWidth: 34,
+      minHeight: 34,
+      maxWidth: 34,
+      maxHeight: 34,
+    ),
+    style: IconButton.styleFrom(
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      backgroundColor: cPanel(context),
+      side: BorderSide(color: cLine(context)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    ),
+  );
 }
 
 class _SyncButton extends StatelessWidget {
@@ -1064,7 +1101,8 @@ class _SyncButton extends StatelessWidget {
     // inside the 8-hour cache window appeared to do nothing at all.
     onPressed: store.busy ? null : () => _manualSync(context, store),
     icon: const Icon(Icons.refresh_rounded, size: 17),
-    label: Text(store.busy ? 'Syncing…' : 'Sync now'));
+    label: Text(store.busy ? 'Syncing…' : 'Sync now'),
+  );
 }
 
 /// Shows the result of a manual sync so the button always visibly reacts.
@@ -1094,10 +1132,7 @@ class _HorizonBrief extends StatelessWidget {
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [
-            cMint(context).withValues(alpha: .13),
-            cPanel(context),
-          ],
+          colors: [cMint(context).withValues(alpha: .13), cPanel(context)],
         ),
         borderRadius: BorderRadius.circular(18),
         border: Border.all(color: cLine(context)),
@@ -1157,9 +1192,7 @@ class _HorizonBrief extends StatelessWidget {
                         ),
                       )
                     : const Icon(Icons.auto_awesome_rounded, size: 14),
-                label: Text(
-                  hasBrief ? 'Refresh brief' : 'Brief me with AI',
-                ),
+                label: Text(hasBrief ? 'Refresh brief' : 'Brief me with AI'),
               ),
             ],
           ),
@@ -1169,11 +1202,7 @@ class _HorizonBrief extends StatelessWidget {
               store.streamStatus!,
               maxLines: 6,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 13,
-                height: 1.6,
-                color: cInk(context),
-              ),
+              style: TextStyle(fontSize: 13, height: 1.6, color: cInk(context)),
             )
           else if (hasBrief)
             SelectableText(
@@ -1201,27 +1230,164 @@ class _HorizonBrief extends StatelessWidget {
   }
 }
 
+/// First-run card shown on the News page until the user dismisses it. It is
+/// informational only — nothing is blocked on it, and it never comes back
+/// once "Got it" is tapped ([AppStore.completeOnboarding]).
+class _OnboardingCard extends StatelessWidget {
+  const _OnboardingCard({required this.store});
+  final AppStore store;
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.fromLTRB(16, 14, 12, 14),
+    decoration: BoxDecoration(
+      color: cPanel(context),
+      borderRadius: BorderRadius.circular(18),
+      border: Border.all(color: cViolet(context).withValues(alpha: .35)),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(Icons.waving_hand_outlined, size: 16, color: cViolet(context)),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Welcome to your local-first newsroom',
+                style: TextStyle(
+                  color: cInk(context),
+                  fontWeight: FontWeight.w700,
+                  fontSize: 13.5,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Dismiss',
+              visualDensity: VisualDensity.compact,
+              icon: Icon(Icons.close_rounded, size: 18, color: cMuted(context)),
+              onPressed: store.completeOnboarding,
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Stories, AI briefings and notes stay on this device. Nothing is sent to a cloud unless you connect an online model yourself.',
+          style: TextStyle(
+            color: cMuted(context),
+            fontSize: 12.5,
+            height: 1.55,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            FilledButton.tonal(
+              onPressed: () => openHub(context, store, section: 5),
+              child: const Text('Run a health check'),
+            ),
+            OutlinedButton(
+              onPressed: () => openHub(context, store),
+              child: const Text('Open the hub'),
+            ),
+            TextButton(
+              onPressed: store.completeOnboarding,
+              child: const Text('Got it'),
+            ),
+          ],
+        ),
+      ],
+    ),
+  );
+}
+
 class _EmptyNews extends StatelessWidget {
   const _EmptyNews({required this.store, required this.onSetup});
-  final AppStore store; final VoidCallback onSetup;
-  @override Widget build(BuildContext context) => Padding(padding: const EdgeInsets.fromLTRB(24, 20, 24, 40),
-    child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 510), child: Column(mainAxisSize: MainAxisSize.min, children: [
-      Container(width: 68, height: 68, decoration: BoxDecoration(color: cPanel(context), borderRadius: BorderRadius.circular(22), border: Border.all(color: cLine(context))),
-        child: Icon(Icons.auto_stories_outlined, color: cViolet(context), size: 28)),
-      const SizedBox(height: 17),
-      Text(store.search.trim().isNotEmpty ? 'No stories match this search.' : store.topic != 'All' ? 'Nothing in ${store.topic} yet.' : 'Your newsroom is ready when you are.',
-        textAlign: TextAlign.center, style: TextStyle(fontWeight: FontWeight.w800, fontSize: 20, color: cInk(context))),
-      const SizedBox(height: 9),
-      Text(store.status, textAlign: TextAlign.center, style: TextStyle(fontSize: 13, color: cMuted(context), height: 1.6)),
-      const SizedBox(height: 17),
-      Wrap(alignment: WrapAlignment.center, spacing: 9, runSpacing: 9, children: [
-        FilledButton.icon(onPressed: store.busy ? null : () => _manualSync(context, store), icon: const Icon(Icons.refresh_rounded, size: 16), label: const Text('Sync news')),
-        OutlinedButton.icon(onPressed: onSetup, icon: const Icon(Icons.tune_rounded, size: 16), label: const Text('Topics & sources')),
-      ]),
-      const SizedBox(height: 13),
-      Text('Pick a few topics or bring an RSS feed. No account or API key is needed to read the news.',
-        textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: cMuted(context), height: 1.5)),
-    ]))));
+  final AppStore store;
+  final VoidCallback onSetup;
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(24, 20, 24, 40),
+    child: Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 510),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 68,
+              height: 68,
+              decoration: BoxDecoration(
+                color: cPanel(context),
+                borderRadius: BorderRadius.circular(22),
+                border: Border.all(color: cLine(context)),
+              ),
+              child: Icon(
+                Icons.auto_stories_outlined,
+                color: cViolet(context),
+                size: 28,
+              ),
+            ),
+            const SizedBox(height: 17),
+            Text(
+              store.search.trim().isNotEmpty
+                  ? 'No stories match this search.'
+                  : store.topic != 'All'
+                  ? 'Nothing in ${store.topic} yet.'
+                  : 'Your newsroom is ready when you are.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontWeight: FontWeight.w800,
+                fontSize: 20,
+                color: cInk(context),
+              ),
+            ),
+            const SizedBox(height: 9),
+            Text(
+              store.status,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 13,
+                color: cMuted(context),
+                height: 1.6,
+              ),
+            ),
+            const SizedBox(height: 17),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 9,
+              runSpacing: 9,
+              children: [
+                FilledButton.icon(
+                  onPressed: store.busy
+                      ? null
+                      : () => _manualSync(context, store),
+                  icon: const Icon(Icons.refresh_rounded, size: 16),
+                  label: const Text('Sync news'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: onSetup,
+                  icon: const Icon(Icons.tune_rounded, size: 16),
+                  label: const Text('Topics & sources'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 13),
+            Text(
+              'Pick a few topics or bring an RSS feed. No account or API key is needed to read the news.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 12,
+                color: cMuted(context),
+                height: 1.5,
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 }
 
 /// A compact label that always tells the reader where a story came from.
@@ -1262,94 +1428,298 @@ class _SourceChip extends StatelessWidget {
 }
 
 class NewsRow extends StatelessWidget {
-  const NewsRow({super.key, required this.store, required this.article, required this.index, required this.onTap});
-  final AppStore store; final Article article; final int index; final VoidCallback onTap;
-  @override Widget build(BuildContext context) => InkWell(onTap: onTap, borderRadius: BorderRadius.circular(12),
-    child: Padding(padding: const EdgeInsets.symmetric(vertical: 15), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      _StoryArt(article: article, index: index, size: 86, radius: 16),
-      const SizedBox(width: 14),
-      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          Flexible(child: Text(article.topic.toUpperCase(), overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 10, letterSpacing: .7, color: cMint(context), fontWeight: FontWeight.w700))),
-          const Spacer(), _ArticleMenu(store: store, article: article),
-        ]),
-        const SizedBox(height: 6),
-        Text(article.title, maxLines: 3, overflow: TextOverflow.ellipsis,
-          style: TextStyle(color: cInk(context), fontWeight: FontWeight.w700, fontSize: 15, height: 1.35, letterSpacing: -.2)),
-        const SizedBox(height: 8),
-        Row(children: [
-          Flexible(child: _SourceChip(source: article.source)),
-          const SizedBox(width: 6),
-          Text(_ago(article.published), style: TextStyle(color: cMuted(context), fontSize: 11)),
-          if (store.isSaved(article)) ...[const SizedBox(width: 6), Icon(Icons.bookmark_rounded, size: 15, color: cViolet(context))],
-        ]),
-      ])),
-    ])));
+  const NewsRow({
+    super.key,
+    required this.store,
+    required this.article,
+    required this.index,
+    required this.onTap,
+  });
+  final AppStore store;
+  final Article article;
+  final int index;
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) => InkWell(
+    onTap: onTap,
+    borderRadius: BorderRadius.circular(12),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(vertical: 15),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _StoryArt(article: article, index: index, size: 86, radius: 16),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        article.topic.toUpperCase(),
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10,
+                          letterSpacing: .7,
+                          color: cMint(context),
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    const Spacer(),
+                    _ArticleMenu(store: store, article: article),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  article.title,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: cInk(context),
+                    fontWeight: FontWeight.w700,
+                    fontSize: 15,
+                    height: 1.35,
+                    letterSpacing: -.2,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Flexible(child: _SourceChip(source: article.source)),
+                    const SizedBox(width: 6),
+                    Text(
+                      _ago(article.published),
+                      style: TextStyle(color: cMuted(context), fontSize: 11),
+                    ),
+                    if (store.isSaved(article)) ...[
+                      const SizedBox(width: 6),
+                      Icon(
+                        Icons.bookmark_rounded,
+                        size: 15,
+                        color: cViolet(context),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
 }
 
 class NewsCard extends StatelessWidget {
-  const NewsCard({super.key, required this.store, required this.article, required this.index, required this.onTap});
-  final AppStore store; final Article article; final int index; final VoidCallback onTap;
-  @override Widget build(BuildContext context) => Material(color: cPanel(context), shape: RoundedRectangleBorder(
-    borderRadius: BorderRadius.circular(20), side: BorderSide(color: cLine(context))),
-    clipBehavior: Clip.antiAlias, child: InkWell(onTap: onTap, child: Padding(padding: const EdgeInsets.all(14),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        _StoryArt(article: article, index: index, size: 136, radius: 14),
-        const SizedBox(width: 15),
-        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Expanded(child: Text(article.topic.toUpperCase(), maxLines: 1, overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 10, letterSpacing: .8, color: cMint(context), fontWeight: FontWeight.w700))),
-            const SizedBox(width: 8), _ArticleMenu(store: store, article: article),
-          ]),
-          const SizedBox(height: 8),
-          Expanded(child: Text(article.title, maxLines: 3, overflow: TextOverflow.ellipsis,
-            style: TextStyle(color: cInk(context), fontWeight: FontWeight.w700, fontSize: 16, height: 1.3, letterSpacing: -.25))),
-          const SizedBox(height: 6),
-          Row(children: [
-            Flexible(child: _SourceChip(source: article.source)),
-            const SizedBox(width: 7), Text(_ago(article.published), style: TextStyle(color: cMuted(context), fontSize: 11)),
-            const Spacer(), if (store.isSaved(article)) Icon(Icons.bookmark_rounded, size: 15, color: cViolet(context)),
-          ]),
-        ])),
-      ]))));
+  const NewsCard({
+    super.key,
+    required this.store,
+    required this.article,
+    required this.index,
+    required this.onTap,
+  });
+  final AppStore store;
+  final Article article;
+  final int index;
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) => Material(
+    color: cPanel(context),
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(20),
+      side: BorderSide(color: cLine(context)),
+    ),
+    clipBehavior: Clip.antiAlias,
+    child: InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _StoryArt(article: article, index: index, size: 136, radius: 14),
+            const SizedBox(width: 15),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          article.topic.toUpperCase(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10,
+                            letterSpacing: .8,
+                            color: cMint(context),
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      _ArticleMenu(store: store, article: article),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: Text(
+                      article.title,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: cInk(context),
+                        fontWeight: FontWeight.w700,
+                        fontSize: 16,
+                        height: 1.3,
+                        letterSpacing: -.25,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Flexible(child: _SourceChip(source: article.source)),
+                      const SizedBox(width: 7),
+                      Text(
+                        _ago(article.published),
+                        style: TextStyle(color: cMuted(context), fontSize: 11),
+                      ),
+                      const Spacer(),
+                      if (store.isSaved(article))
+                        Icon(
+                          Icons.bookmark_rounded,
+                          size: 15,
+                          color: cViolet(context),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 }
 
 class _StoryArt extends StatelessWidget {
-  const _StoryArt({required this.article, required this.index, required this.size, required this.radius});
-  final Article article; final int index; final double size, radius;
-  @override Widget build(BuildContext context) {
-    final hash = article.title.codeUnits.fold<int>(index, (a, b) => (a * 31 + b) & 0x7fffffff);
+  const _StoryArt({
+    required this.article,
+    required this.index,
+    required this.size,
+    required this.radius,
+  });
+  final Article article;
+  final int index;
+  final double size, radius;
+  @override
+  Widget build(BuildContext context) {
+    final hash = article.title.codeUnits.fold<int>(
+      index,
+      (a, b) => (a * 31 + b) & 0x7fffffff,
+    );
     final color = cArt(context, hash);
-    final letter = article.title.trim().isEmpty ? 'V' : article.title.trim()[0].toUpperCase();
-    return Container(width: size, height: size, decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(radius), gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight,
-        colors: [color.withValues(alpha: .95), color.withValues(alpha: .42), const Color(0xFF11131C)]),
-      border: Border.all(color: Colors.white.withValues(alpha: .06))), child: Stack(children: [
-        Positioned(right: -size * .18, top: -size * .22, child: Container(width: size * .75, height: size * .75,
-          decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: Colors.white.withValues(alpha: .08), width: 1.2)))),
-        Positioned(left: size * .16, bottom: size * .14, child: Text(letter, style: TextStyle(color: Colors.white.withValues(alpha: .9),
-          fontSize: size * .35, fontWeight: FontWeight.w900, height: 1, letterSpacing: -2))),
-        Positioned(left: size * .16, top: size * .14, child: Icon(Icons.auto_awesome_rounded, size: size * .14, color: Colors.white.withValues(alpha: .46))),
-      ]));
+    final letter = article.title.trim().isEmpty
+        ? 'V'
+        : article.title.trim()[0].toUpperCase();
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            color.withValues(alpha: .95),
+            color.withValues(alpha: .42),
+            const Color(0xFF11131C),
+          ],
+        ),
+        border: Border.all(color: Colors.white.withValues(alpha: .06)),
+      ),
+      child: Stack(
+        children: [
+          Positioned(
+            right: -size * .18,
+            top: -size * .22,
+            child: Container(
+              width: size * .75,
+              height: size * .75,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: .08),
+                  width: 1.2,
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            left: size * .16,
+            bottom: size * .14,
+            child: Text(
+              letter,
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: .9),
+                fontSize: size * .35,
+                fontWeight: FontWeight.w900,
+                height: 1,
+                letterSpacing: -2,
+              ),
+            ),
+          ),
+          Positioned(
+            left: size * .16,
+            top: size * .14,
+            child: Icon(
+              Icons.auto_awesome_rounded,
+              size: size * .14,
+              color: Colors.white.withValues(alpha: .46),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 
 class _ArticleMenu extends StatelessWidget {
   const _ArticleMenu({required this.store, required this.article});
-  final AppStore store; final Article article;
-  @override Widget build(BuildContext context) => PopupMenuButton<String>(tooltip: 'Story actions',
-    padding: EdgeInsets.zero, iconSize: 18, icon: Icon(Icons.more_horiz_rounded, color: cMuted(context)),
-    constraints: const BoxConstraints(minWidth: 190), onSelected: (v) async {
+  final AppStore store;
+  final Article article;
+  @override
+  Widget build(BuildContext context) => PopupMenuButton<String>(
+    tooltip: 'Story actions',
+    padding: EdgeInsets.zero,
+    iconSize: 18,
+    icon: Icon(Icons.more_horiz_rounded, color: cMuted(context)),
+    constraints: const BoxConstraints(minWidth: 190),
+    onSelected: (v) async {
       if (v == 'saved') store.toggleSaved(article);
-      if (v == 'open') { final u = Uri.tryParse(article.url); if (u != null) await launchUrl(u, mode: LaunchMode.externalApplication); }
+      if (v == 'open') {
+        final u = Uri.tryParse(article.url);
+        if (u != null) await launchUrl(u, mode: LaunchMode.externalApplication);
+      }
       if (v == 'hide') store.removeArticle(article);
-    }, itemBuilder: (_) => [
-      PopupMenuItem(value: 'saved', child: Text(store.isSaved(article) ? 'Remove bookmark' : 'Save for later')),
+    },
+    itemBuilder: (_) => [
+      PopupMenuItem(
+        value: 'saved',
+        child: Text(
+          store.isSaved(article) ? 'Remove bookmark' : 'Save for later',
+        ),
+      ),
       const PopupMenuItem(value: 'open', child: Text('Open original')),
       const PopupMenuItem(value: 'hide', child: Text('Hide this story')),
-    ]);
+    ],
+  );
 }
 
 Future<void> showNewsDetail(
@@ -1381,10 +1751,7 @@ Future<void> showNewsDetail(
                 children: [
                   Row(
                     children: [
-                      _Tag(
-                        current.topic.toUpperCase(),
-                        color: cMint(context),
-                      ),
+                      _Tag(current.topic.toUpperCase(), color: cMint(context)),
                       const Spacer(),
                       _IconButton(
                         icon: Icons.close_rounded,
@@ -1485,10 +1852,7 @@ Future<void> showNewsDetail(
                                   );
                                 }
                               },
-                        icon: const Icon(
-                          Icons.auto_awesome_outlined,
-                          size: 16,
-                        ),
+                        icon: const Icon(Icons.auto_awesome_outlined, size: 16),
                         label: Text(
                           brief.isEmpty
                               ? 'Summarize with AI'
@@ -1538,20 +1902,187 @@ class _ChatPageState extends State<ChatPage> {
     final ready = store.usesLocalAi && store.activeModel == null
         ? store.ensureModelReady()
         : Future<void>.value();
-    ready
-        .then((_) => store.sendChat(value))
-        .whenComplete(() {
-          if (!mounted) return;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (scroll.hasClients) {
-              scroll.animateTo(
-                scroll.position.maxScrollExtent,
-                duration: const Duration(milliseconds: 200),
-                curve: Curves.easeOut,
-              );
-            }
-          });
-        });
+    ready.then((_) => store.sendChat(value)).whenComplete(() {
+      if (!mounted) return;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (scroll.hasClients) {
+          scroll.animateTo(
+            scroll.position.maxScrollExtent,
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOut,
+          );
+        }
+      });
+    });
+  }
+
+  /// Bottom sheet listing saved conversations: switch, start a new one,
+  /// rename, delete or compact the history into a summary.
+  Future<void> _showConversations(BuildContext context) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: cPanel(context),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (sheet) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * .7,
+          ),
+          child: AnimatedBuilder(
+            animation: store,
+            builder: (context, _) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 14, 12, 6),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Conversations',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 17,
+                            color: cInk(context),
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: () {
+                          store.newChat();
+                          Navigator.of(sheet).pop();
+                        },
+                        icon: const Icon(Icons.add_rounded, size: 17),
+                        label: const Text('New'),
+                      ),
+                    ],
+                  ),
+                ),
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final c in store.conversations)
+                        ListTile(
+                          dense: true,
+                          selected: c.id == store.activeConversationId,
+                          title: Text(
+                            c.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: cInk(context),
+                              fontWeight: c.id == store.activeConversationId
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                            ),
+                          ),
+                          subtitle: Text(
+                            'Updated ${hubAgo(c.updated)}${c.summary == null || c.summary!.isEmpty ? '' : ' · summarised'}',
+                            style: TextStyle(
+                              color: cMuted(context),
+                              fontSize: 11,
+                            ),
+                          ),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _IconButton(
+                                icon: Icons.drive_file_rename_outline_rounded,
+                                tooltip: 'Rename',
+                                onTap: () async {
+                                  final controller = TextEditingController(
+                                    text: c.title,
+                                  );
+                                  final name = await showDialog<String>(
+                                    context: sheet,
+                                    builder: (d) => AlertDialog(
+                                      title: const Text('Rename conversation'),
+                                      content: TextField(
+                                        controller: controller,
+                                        autofocus: true,
+                                        decoration: const InputDecoration(
+                                          labelText: 'Title',
+                                        ),
+                                        onSubmitted: (v) =>
+                                            Navigator.of(d).pop(v),
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () =>
+                                              Navigator.of(d).pop(),
+                                          child: const Text('Cancel'),
+                                        ),
+                                        FilledButton(
+                                          onPressed: () => Navigator.of(
+                                            d,
+                                          ).pop(controller.text),
+                                          child: const Text('Rename'),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                  controller.dispose();
+                                  final t = name?.trim() ?? '';
+                                  if (t.isNotEmpty) {
+                                    store.renameConversation(c.id, t);
+                                  }
+                                },
+                              ),
+                              _IconButton(
+                                icon: Icons.delete_outline_rounded,
+                                tooltip: 'Delete',
+                                onTap: () {
+                                  store.deleteConversation(c.id);
+                                  if (store.conversations.isEmpty) {
+                                    Navigator.of(sheet).pop();
+                                  }
+                                },
+                              ),
+                            ],
+                          ),
+                          onTap: () {
+                            store.selectConversation(c.id);
+                            Navigator.of(sheet).pop();
+                          },
+                        ),
+                      if (store.conversations.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 10, 18, 20),
+                          child: Text(
+                            'No conversations yet. Ask something to start one.',
+                            style: TextStyle(
+                              color: cMuted(context),
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                if (store.chat.length > 4)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+                    child: TextButton.icon(
+                      onPressed: store.generating
+                          ? null
+                          : () {
+                              store.compactConversation();
+                              Navigator.of(sheet).pop();
+                            },
+                      icon: const Icon(Icons.compress_rounded, size: 16),
+                      label: const Text('Compact this conversation'),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -1564,7 +2095,8 @@ class _ChatPageState extends State<ChatPage> {
   @override
   Widget build(BuildContext context) {
     final local = store.usesLocalAi;
-    final canGenerate = store.hasLocalModel ||
+    final canGenerate =
+        store.hasLocalModel ||
         (!local &&
             store.apiKey.isNotEmpty &&
             store.apiUrl.isNotEmpty &&
@@ -1588,6 +2120,14 @@ class _ChatPageState extends State<ChatPage> {
                     _ConnectionBadge(
                       store: store,
                       onTap: () => _openModelPicker(context, store),
+                    ),
+                    const SizedBox(width: 7),
+                    _IconButton(
+                      icon: Icons.history_rounded,
+                      tooltip: 'Conversations',
+                      onTap: store.generating
+                          ? null
+                          : () => _showConversations(context),
                     ),
                     const SizedBox(width: 7),
                     _IconButton(
@@ -1617,7 +2157,12 @@ class _ChatPageState extends State<ChatPage> {
                             child: Container(
                               margin: const EdgeInsets.only(bottom: 14),
                               constraints: const BoxConstraints(maxWidth: 700),
-                              padding: const EdgeInsets.fromLTRB(16, 13, 16, 13),
+                              padding: const EdgeInsets.fromLTRB(
+                                16,
+                                13,
+                                16,
+                                13,
+                              ),
                               decoration: BoxDecoration(
                                 color: user
                                     ? cViolet(context).withValues(alpha: .16)
@@ -1653,6 +2198,26 @@ class _ChatPageState extends State<ChatPage> {
                                       color: cInk(context),
                                     ),
                                   ),
+                                  if (!user &&
+                                      i == store.chat.length - 1 &&
+                                      !store.generating)
+                                    Align(
+                                      alignment: Alignment.centerLeft,
+                                      child: TextButton.icon(
+                                        onPressed: store.regenerateLast,
+                                        icon: const Icon(
+                                          Icons.refresh_rounded,
+                                          size: 15,
+                                        ),
+                                        label: const Text('Regenerate'),
+                                        style: TextButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          textStyle: const TextStyle(
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
                                 ],
                               ),
                             ),
@@ -1950,6 +2515,8 @@ class ChessPage extends StatelessWidget {
                                   : store.chessSource == 'model' &&
                                         store.aiConfigured
                                   ? 'Model ready'
+                                  : store.chessSource == 'pawn'
+                                  ? 'Pawn ready'
                                   : 'Engine ready',
                               style: TextStyle(
                                 color: cMint(context),
@@ -2021,6 +2588,8 @@ class ChessPage extends StatelessWidget {
                                 store.chessSource == 'model' &&
                                         store.aiConfigured
                                     ? 'MODEL'
+                                    : store.chessSource == 'pawn'
+                                    ? 'PAWN · NEURAL'
                                     : 'ENGINE',
                                 color: cMint(context),
                               ),
@@ -2059,11 +2628,13 @@ class ChessPage extends StatelessWidget {
                         ),
                         const SizedBox(height: 10),
                         Text(
-                          store.hasLocalModel
-                              ? 'Your GGUF model picks each move from the legal move list. If the model cannot answer or suggests something illegal, a small built-in engine plays instead.'
+                          store.pawnWeightsPath != null
+                              ? 'Pawn — a tiny 0.94M-parameter chess transformer — picks each move locally from the legal move list. No GGUF model is needed for it; a GGUF or online model is used instead when you ask for the model, and the built-in engine is always the fallback.'
+                              : store.hasLocalModel
+                              ? 'Your GGUF model picks each move from the legal move list. If the model cannot answer or suggests something illegal, a small built-in engine plays instead. Add Pawn weights (pawn*.safetensors) to the models folder for a stronger local neural opponent.'
                               : !store.usesLocalAi && store.aiConfigured
-                              ? 'Your online model picks each move from the legal move list. If it cannot answer or suggests something illegal, a small built-in engine plays instead.'
-                              : 'Import a GGUF model or connect an online model in Settings to let the AI pick the moves. Until then a small built-in engine plays.',
+                              ? 'Your online model picks each move from the legal move list. If it cannot answer or suggests something illegal, a small built-in engine plays instead. Add Pawn weights (pawn*.safetensors) to the models folder for a local neural opponent.'
+                              : 'Import a GGUF model or connect an online model in Settings to let the AI pick the moves, or add Pawn weights (pawn*.safetensors) to the models folder for a local neural opponent. Until then a small built-in engine plays.',
                           style: TextStyle(
                             color: cMuted(context),
                             fontSize: 11,
@@ -2118,7 +2689,7 @@ void _showChessHelp(BuildContext context) => showDialog<void>(
         ),
         const SizedBox(height: 12),
         Text(
-          'The configured AI model picks a move from the list of legal moves. If it suggests something illegal or cannot answer, Vamjoke filters that suggestion and uses its compact built-in engine instead.',
+          'If Pawn weights are in the models folder, Pawn (a tiny chess transformer that runs entirely on-device) picks a move from the list of legal moves. With a GGUF or online model configured, that model is asked instead; an illegal suggestion is filtered out and the built-in engine plays.',
           style: TextStyle(height: 1.6, fontSize: 13, color: cMuted(context)),
         ),
         const SizedBox(height: 12),
@@ -2331,7 +2902,11 @@ class _ChessBoardState extends State<ChessBoard> {
           );
         }
         if (mounted) setState(() => selected = null);
-        if (uci != null) await widget.store.chessMove(uci, model: true);
+        // The configured model is asked when the user has one; Pawn (when
+        // installed) and the built-in engine are the fallbacks.
+        if (uci != null) {
+          await widget.store.chessMove(uci, model: widget.store.aiConfigured);
+        }
         return;
       }
     }
@@ -2433,6 +3008,28 @@ class SettingsPage extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(21, 0, 21, 32),
               sliver: SliverList.list(
                 children: [
+                  const _SectionTitle(
+                    'NEWSROOM',
+                    icon: Icons.dashboard_customize_outlined,
+                  ),
+                  _Panel(
+                    child: ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const _TileIcon(
+                        Icons.dashboard_customize_outlined,
+                      ),
+                      title: Text('Newsroom hub', style: _tileTitle(context)),
+                      subtitle: Text(
+                        'Briefings, search, saved notes, sources, storage, diagnostics and web search',
+                        style: _tileSub(context),
+                      ),
+                      trailing: Icon(
+                        Icons.chevron_right_rounded,
+                        color: cMuted(context),
+                      ),
+                      onTap: () => openHub(context, store),
+                    ),
+                  ),
                   const _SectionTitle(
                     'INTELLIGENCE',
                     icon: Icons.memory_rounded,
@@ -2753,9 +3350,7 @@ class SettingsPage extends StatelessWidget {
                           const Divider(height: 1),
                           SwitchListTile(
                             contentPadding: EdgeInsets.zero,
-                            secondary: const _TileIcon(
-                              Icons.speed_rounded,
-                            ),
+                            secondary: const _TileIcon(Icons.speed_rounded),
                             title: Text(
                               'Hardware acceleration',
                               style: _tileTitle(context),
@@ -3307,7 +3902,10 @@ class LocalModelsPage extends StatelessWidget {
                   ],
                 ],
               ),
-              if (store.busy || store.status.contains('Import') || store.status.contains('Loading') || store.status.contains('Download'))
+              if (store.busy ||
+                  store.status.contains('Import') ||
+                  store.status.contains('Loading') ||
+                  store.status.contains('Download'))
                 Padding(
                   padding: const EdgeInsets.only(top: 10),
                   child: Column(
@@ -3410,7 +4008,9 @@ class LocalModelsPage extends StatelessWidget {
                                   ? '${(m.bytes / 1048576).toStringAsFixed(1)} MB  ·  ⚠ ${m.problem!.title}'
                                   : '${(m.bytes / 1048576).toStringAsFixed(1)} MB${m.info?.summary.isNotEmpty == true ? '  ·  ${m.info!.summary}' : ''}',
                               style: _tileSub(context).copyWith(
-                                color: m.problem != null ? cCoral(context) : null,
+                                color: m.problem != null
+                                    ? cCoral(context)
+                                    : null,
                               ),
                             ),
                             if (m.problem != null)
@@ -3441,7 +4041,8 @@ class LocalModelsPage extends StatelessWidget {
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (store.activeModel == m.path && m.problem == null)
+                            if (store.activeModel == m.path &&
+                                m.problem == null)
                               IconButton(
                                 tooltip: store.modelState.startsWith('Loading')
                                     ? 'Loading…'
@@ -3459,7 +4060,8 @@ class LocalModelsPage extends StatelessWidget {
                               tooltip: 'Remove model from this device',
                               onPressed: store.generating
                                   ? null
-                                  : () => _confirmDeleteModel(context, store, m),
+                                  : () =>
+                                        _confirmDeleteModel(context, store, m),
                               icon: Icon(
                                 Icons.delete_outline_rounded,
                                 size: 19,
@@ -3566,6 +4168,8 @@ class LocalModelsPage extends StatelessWidget {
                 ),
               ])
                 _DownloadTile(store: store, model: m),
+              const SizedBox(height: 13),
+              _DownloadFromUrl(store: store),
               const SizedBox(height: 17),
               Text(
                 'No model is downloaded automatically. Local news collection and chess are usable before any model is installed.',
@@ -3577,6 +4181,103 @@ class LocalModelsPage extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// Lets the user paste a public HTTPS link to any GGUF file (for example a
+/// model from Hugging Face) and downloads it into app storage. The URL is
+/// validated by [SafeHttp.safeEndpoint] inside [AppStore.downloadModel].
+class _DownloadFromUrl extends StatefulWidget {
+  const _DownloadFromUrl({required this.store});
+  final AppStore store;
+  @override
+  State<_DownloadFromUrl> createState() => _DownloadFromUrlState();
+}
+
+class _DownloadFromUrlState extends State<_DownloadFromUrl> {
+  final url = TextEditingController();
+  final name = TextEditingController();
+
+  @override
+  void dispose() {
+    url.dispose();
+    name.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    final busy = store.busy || store.generating;
+    String suggested() {
+      final raw = url.text.trim();
+      if (raw.isEmpty) return 'my-model.gguf';
+      final last =
+          Uri.tryParse(
+            raw,
+          )?.pathSegments.where((s) => s.isNotEmpty).lastOrNull ??
+          '';
+      return last.toLowerCase().endsWith('.gguf') && last.isNotEmpty
+          ? last
+          : 'my-model.gguf';
+    }
+
+    return _Panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const _TileIcon(Icons.link_rounded),
+            title: Text('Download from a URL', style: _tileTitle(context)),
+            subtitle: Text(
+              'Paste a direct HTTPS link to a .gguf file. Only public, well-known hosts are allowed; the download can be resumed.',
+              style: _tileSub(context),
+            ),
+          ),
+          TextField(
+            controller: url,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              labelText: 'GGUF URL (https://…)',
+              hintText: 'https://huggingface.co/…/model.gguf',
+            ),
+            onChanged: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: name,
+            decoration: InputDecoration(
+              labelText: 'Save as (optional)',
+              helperText:
+                  'File name in the models folder · default ${suggested()}',
+            ),
+          ),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: FilledButton.icon(
+              onPressed: busy || url.text.trim().isEmpty
+                  ? null
+                  : () async {
+                      final n = name.text.trim().isEmpty
+                          ? suggested()
+                          : name.text.trim();
+                      await store.downloadModel(n, url.text.trim());
+                      if (!context.mounted) return;
+                      url.clear();
+                      name.clear();
+                      ScaffoldMessenger.of(
+                        context,
+                      ).showSnackBar(SnackBar(content: Text(store.status)));
+                    },
+              icon: const Icon(Icons.download_rounded, size: 17),
+              label: const Text('Download model'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _Downloadable {

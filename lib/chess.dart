@@ -47,8 +47,10 @@ class ChessGame {
 
   void reset() {
     board = List<String>.filled(64, '.');
+    // Index 0 is a8 and 63 is h1, so Black starts in rows 0..1 and White in
+    // rows 6..7 (white pawns move towards lower indices).
     board.setRange(0, 16, 'rnbqkbnrpppppppp'.split(''));
-    board.setRange(48, 64, 'PPPPPPPPRNBQKBNR'.split(''));
+    board.setRange(48, 64, 'PPPPPPPPRNBQKBNR'.split('')); // a8..h1: e1=K (60), d1=Q (59)
     turn = 'w';
     wCastleK = wCastleQ = bCastleK = bCastleQ = true;
     ep = null;
@@ -56,6 +58,24 @@ class ChessGame {
     history = [];
     uciHistory = [];
     repetition = {fenKey: 1};
+  }
+
+  /// Independent copy of the position and its history (used by engines that
+  /// need to probe moves without changing the real game).
+  ChessGame copy() {
+    final g = ChessGame();
+    g.board = List<String>.of(board);
+    g.turn = turn;
+    g.wCastleK = wCastleK;
+    g.wCastleQ = wCastleQ;
+    g.bCastleK = bCastleK;
+    g.bCastleQ = bCastleQ;
+    g.ep = ep;
+    g._halfmove = _halfmove;
+    g.history = List<String>.of(history);
+    g.uciHistory = List<String>.of(uciHistory);
+    g.repetition = Map<String, int>.of(repetition);
+    return g;
   }
 
   String get fenKey {

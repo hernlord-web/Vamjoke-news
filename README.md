@@ -33,6 +33,20 @@ For Windows, the llama.cpp runtime DLL (`windows/runtime/llama.dll`) is copied n
 Signed release builds are attached to [GitHub Releases](https://github.com/hernlord-web/Vamjoke-news/releases):
 an Android APK and a Windows zip/exe.
 
+### 1.6.0
+
+- **Newsroom hub.** A new all-in-one hub reachable from the home page and
+  settings: daily briefings (AI or link-only), saved stories, feed health and
+  source management, storage usage with pruning/backup, diagnostics, and web
+  search settings.
+- **Local-first core split.** Database, safe HTTP, notification, secret-store
+  and background-sync services now live under `lib/core/`, with AI, news,
+  RAG, search and chess logic under `lib/services/`.
+- **Chess engine upgrade.** The new pawn engine plays legal moves at
+  temperature 0 and samples only legal moves with a seeded temperature.
+- **Phone header fixes.** Long titles ellipsize on one line, and the
+  connection badge plus header buttons no longer overflow at 390 px.
+
 ### 1.5.1
 
 - **Android database actually loads.** In 1.5.0 the SQLite library was still

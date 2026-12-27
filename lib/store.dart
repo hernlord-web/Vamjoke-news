@@ -1,24 +1,63 @@
-import 'dart:isolate';
+/// Vamjoke News application store.
+///
+/// A thin, UI-facing facade over the V2 services. It keeps the public surface
+/// the screens already use (and that the v1.5 tests pin down) while the work
+/// is delegated to focused components:
+///
+///  * [VamjokeDatabase]     – SQLite with versioned migrations, backups, FTS5
+///  * [FeedParser] + adapters – RSS/Atom/HN/GitHub/Google News collection
+///  * [RagService] / [ContextManager] – retrieval and bounded prompt context
+///  * [AiService] + providers – local GGUF by default, online only on opt-in
+///  * [NotificationService] / [SyncScheduler] – digests and periodic sync
+///
+/// Everything stays on the device unless the user explicitly configures an
+/// online provider or search key.
+library;
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
+import 'dart:isolate';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
 import 'package:llama_cpp_dart/llama_cpp_dart.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:sqlite3/sqlite3.dart';
+import 'package:sqlite3/sqlite3.dart' show Database, Row;
 
+import 'core/background/sync_scheduler.dart';
+import 'core/database/database.dart';
+import 'core/database/sqlite_bundle.dart';
+import 'core/models.dart';
+import 'core/networking/safe_http.dart';
+import 'core/notifications/notification_service.dart';
+import 'core/security/secret_store.dart';
+import 'core/utilities/text.dart';
 import 'chess.dart';
 import 'domain.dart';
 import 'gguf.dart';
 import 'runtime_arch.dart';
-import 'sqlite_bundle.dart';
+import 'services/ai/ai_service.dart';
+import 'services/ai/common/provider.dart';
+import 'services/ai/local/llama_engine_adapter.dart';
+import 'services/ai/local/llama_engine_adapter.dart' as llama_engine show kvCacheTypeAllowed, retryableLoadError;
+import 'services/ai/local/local_gguf_provider.dart';
+import 'services/ai/online/openai_compatible_provider.dart';
+import 'services/chess/pawn.dart';
+import 'services/news/adapters.dart';
+import 'services/news/feed_parser.dart';
+import 'services/rag/context_manager.dart';
+import 'services/rag/rag_service.dart';
+import 'services/rag/scoring.dart';
+import 'services/search/search_service.dart';
+
+export 'core/models.dart' show Topic, Feed, Article, Briefing, Conversation, SyncRecord, suggestedFeeds, suggestions;
 export 'gguf.dart';
+export 'services/ai/local/llama_engine_adapter.dart' show kvCacheTypeAllowed, retryableLoadError;
+
+String truncateText(String s, int n) => s.length <= n ? s : '${s.substring(0, n)}…';
 
 class ModelProblem {
   const ModelProblem(this.title, this.reason);
@@ -43,15 +82,8 @@ class LocalModel {
   bool get usable => problem == null;
 }
 
-/// Architectures the bundled llama.cpp runtime can load.
-///
-/// The list is discovered from the shipped native library at runtime (see
-/// `RuntimeArchitectures`) so it can never go stale the way a hard-coded
-/// table did: when llama.cpp gained `qwen35` and `gemma4` but this list did
-/// not, valid models were rejected before llama.cpp ever saw them.
-///
-/// Anything outside the set is still *loadable* — llama.cpp has the final
-/// say — so this is used for reporting only, never to block an import.
+/// Architectures the bundled llama.cpp runtime can load (discovered at
+/// runtime; informational only — llama.cpp has the final say).
 final Set<String> supportedArchitectures = RuntimeArchitectures.instance.names;
 
 /// Indicates a download stream ended before the advertised length; the
@@ -85,39 +117,30 @@ class OnlinePreset {
 }
 
 const onlinePresets = <OnlinePreset>[
-  OnlinePreset(
-    'OpenAI',
-    'https://api.openai.com/v1/chat/completions',
-    'gpt-4o-mini',
-    'Official OpenAI API',
-  ),
-  OnlinePreset(
-    'Groq',
-    'https://api.groq.com/openai/v1/chat/completions',
-    'llama-3.1-8b-instant',
-    'Very fast, free tier',
-  ),
-  OnlinePreset(
-    'OpenRouter',
-    'https://openrouter.ai/api/v1/chat/completions',
-    'qwen/qwen-2.5-7b-instruct',
-    'Many models, free options',
-  ),
-  OnlinePreset(
-    'Together AI',
-    'https://api.together.xyz/v1/chat/completions',
-    'meta-llama/Llama-3.1-8B-Instruct-Turbo',
-    'Hosted open models',
-  ),
-  OnlinePreset(
-    'Ollama (localhost)',
-    'http://localhost:11434/v1/chat/completions',
-    'qwen2.5:3b',
-    'Local server, no key needed',
-  ),
+  OnlinePreset('OpenAI', 'https://api.openai.com/v1/chat/completions', 'gpt-4o-mini', 'Official OpenAI API'),
+  OnlinePreset('Groq', 'https://api.groq.com/openai/v1/chat/completions', 'llama-3.1-8b-instant', 'Very fast, free tier'),
+  OnlinePreset('OpenRouter', 'https://openrouter.ai/api/v1/chat/completions', 'qwen/qwen-2.5-7b-instruct', 'Many models, free options'),
+  OnlinePreset('Together AI', 'https://api.together.xyz/v1/chat/completions', 'meta-llama/Llama-3.1-8B-Instruct-Turbo', 'Hosted open models'),
+  OnlinePreset('Ollama (localhost)', 'http://localhost:11434/v1/chat/completions', 'qwen2.5:3b', 'Local server, no key needed'),
 ];
 
+/// Live web-search provider choices (all optional, none on by default).
+const searchProviders = <String, String>{
+  'none': 'Off — local news only',
+  'brave': 'Brave Search',
+  'tavily': 'Tavily',
+  'custom': 'Custom JSON endpoint',
+};
+
 class AppStore extends ChangeNotifier {
+  /// Compatibility: the GGUF KV-cache sanity check (v1.5 exposed it as a
+  /// static helper on the store; tests still call it that way).
+  static bool kvCacheTypeAllowed(GgufHeader? header) => llama_engine.kvCacheTypeAllowed(header);
+
+  /// Compatibility: which llama.cpp load errors are worth retrying with a
+  /// more conservative configuration.
+  static bool retryableLoadError(Object e) => llama_engine.retryableLoadError(e);
+
   AppStore({
     Directory? support,
     Directory? documents,
@@ -131,10 +154,11 @@ class AppStore extends ChangeNotifier {
   final FilePicker? testFilePicker;
 
   /// Test seam: path to a real `libllama.so` (or `llama.dll`) to load instead
-  /// of the bundled runtime. Only used by tests, e.g. to prove a real GGUF
-  /// imports and runs through [LlamaEngine] on a development machine.
+  /// of the bundled runtime.
   final String? testRuntimeLibrary;
-  Database? _db;
+
+  VamjokeDatabase? _database;
+  Database get _db => _database!.db;
   String _bootError = '';
   Directory? _support, _cache;
   http.Client? _httpClient;
@@ -143,16 +167,12 @@ class AppStore extends ChangeNotifier {
   bool ready = false, busy = false, generating = false, demo = false;
 
   /// Opt-in hardware acceleration (Hexagon NPU / OpenCL) for local GGUF
-  /// models. Off by default: the app stays CPU-only on phones where the
-  /// Hexagon AAR is not validated, and can be switched on per device.
+  /// models. Off by default.
   bool useAccelerator = false;
 
   /// Human-readable summary of the last engine probe (backends/devices).
   String engineSupport = '';
 
-  /// Whether the bundled runtime can offer an accelerator at all. The
-  /// Android arm64 build ships the Hexagon/OpenCL AAR; Windows ships CPU
-  /// backends (ggml-cpu, with no GPU offload).
   bool get acceleratorAvailable => Platform.isAndroid;
   bool _hexagonSeen = false;
   bool _openClSeen = false;
@@ -181,7 +201,7 @@ class AppStore extends ChangeNotifier {
       threads = 2,
       maxTokens = 384;
   double temperature = .35;
-  Timer? _timer, _debounce;
+  Timer? _debounce;
   int syncCounter = 0;
   final chat = <Map<String, String>>[];
   final aiBriefs = <String, String>{};
@@ -192,6 +212,39 @@ class AppStore extends ChangeNotifier {
   String chessReply = '';
   Future<void>? _booting;
   Future<void> init() => _booting ??= _init();
+
+  // Services -----------------------------------------------------------------
+  late final RagService rag;
+  late final LocalGgufProvider _localProvider;
+  OpenAiCompatibleProvider? _onlineProvider;
+  AiService? _aiService;
+  AiService get ai => _aiService!;
+  final NotificationService notifier = NotificationService();
+  final SecretStore secrets = SecretStore();
+  SyncScheduler? _scheduler;
+
+  /// Last failed sync message per source URL (for the Sources screen).
+  final Map<String, String> feedErrors = {};
+
+  // V2 state ------------------------------------------------------------------
+  List<Conversation> conversations = [];
+  String? activeConversationId;
+  String conversationSummary = '';
+  List<Briefing> briefings = [];
+  List<SyncRecord> syncHistory = [];
+  final Map<String, String> notes = {};
+  final Set<String> bookmarkedIds = {};
+  bool searching = false;
+  String searchStatus = '';
+  List<WebResult> webResults = [];
+  final List<SearchOutcome> searchHistory = [];
+  String diagnosticsReport = '';
+  bool showOnboarding = false;
+  String searchProvider = 'none';
+  String searchApiKey = '';
+  String searchEndpoint = '';
+  bool onlineConsent = false;
+
   Future<void> _init() async {
     try {
       _support = supportOverride ?? await getApplicationSupportDirectory();
@@ -200,7 +253,6 @@ class AppStore extends ChangeNotifier {
       try {
         docs = documentsOverride ?? await getTemporaryDirectory();
       } catch (_) {
-        // Cache is optional; keep the app usable if the temp dir is unavailable.
         docs = _support!;
       }
       _cache = Directory(p.join(docs.path, 'vamjoke-cache'));
@@ -209,9 +261,7 @@ class AppStore extends ChangeNotifier {
       } catch (_) {
         _cache = _support;
       }
-      // Android/Windows have no system SQLite: load the copy bundled as an
-      // asset first (without it every launch failed with "Failed to load
-      // dynamic library libsqlite3.so" and no feed could ever load).
+      // Android/Windows have no system SQLite: load the bundled copy first.
       final bundled = await BundledSqlite.ensureLoaded(_support!);
       if (Platform.isAndroid || Platform.isWindows) {
         if (!bundled) {
@@ -221,102 +271,84 @@ class AppStore extends ChangeNotifier {
           );
         }
       }
-      _db = sqlite3.open(p.join(_support!.path, 'vamjoke.db'));
-      _db!.execute(
-        'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;',
-      );
-      _db!.execute(
-        'CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)',
-      );
-      _db!.execute(
-        'CREATE TABLE IF NOT EXISTS articles (id TEXT PRIMARY KEY, url TEXT UNIQUE NOT NULL, title TEXT NOT NULL, source TEXT, published INTEGER, created INTEGER, topic TEXT, summary TEXT, saved INTEGER DEFAULT 0)',
-      );
-      _db!.execute(
-        'CREATE TABLE IF NOT EXISTS topics (name TEXT PRIMARY KEY, query TEXT, icon TEXT, enabled INTEGER)',
-      );
-      _db!.execute(
-        'CREATE TABLE IF NOT EXISTS feeds (url TEXT PRIMARY KEY, name TEXT, topic TEXT, enabled INTEGER)',
-      );
-      _db!.execute(
-        'CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, role TEXT, content TEXT, created INTEGER)',
-      );
-      _db!.execute(
-        'CREATE TABLE IF NOT EXISTS briefs (id TEXT PRIMARY KEY, text TEXT NOT NULL, created INTEGER)',
-      );
-      _db!.execute(
-        'CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, body TEXT, expires INTEGER, used INTEGER)',
-      );
-      _db!.execute(
-        'CREATE INDEX IF NOT EXISTS article_expiry ON articles(created)',
-      );
+      final database = VamjokeDatabase(p.join(_support!.path, 'vamjoke.db'));
+      await database.open(backupDir: Directory(p.join(_support!.path, 'backups')));
+      _database = database;
+      rag = RagService(database);
       _httpClient = testHttp ?? http.Client();
       _httpReady = true;
       final raw = _setting('config');
-      if (raw != null) _decodeConfig(jsonDecode(raw));
+      if (raw != null) {
+        try {
+          _decodeConfig(jsonDecode(raw));
+        } catch (_) {
+          /* keep defaults on a malformed config */
+        }
+      }
       horizonBrief = _setting('horizonBrief') ?? '';
       horizonBriefAt = _setting('horizonBriefAt') ?? '';
-      topics = _db!
+      topics = database
           .select('SELECT * FROM topics ORDER BY rowid')
-          .map(
-            (r) => Topic(
-              r['name'] as String,
-              r['query'] as String,
-              r['icon'] as String,
-              enabled: r['enabled'] == 1,
-            ),
-          )
+          .map((r) => Topic(r['name'] as String, r['query'] as String? ?? '', r['icon'] as String? ?? '#', enabled: r['enabled'] == 1))
           .toList();
       if (topics.isEmpty) {
         topics = List.of(suggestions);
-        _saveTopics();
+        await _saveTopics();
       }
-      feeds = _db!
-          .select('SELECT * FROM feeds ORDER BY rowid')
-          .map(
-            (r) => Feed(
-              name: r['name'] as String,
-              url: r['url'] as String,
-              enabled: r['enabled'] == 1,
-              topic: r['topic'] as String,
-            ),
-          )
-          .toList();
+      feeds = database.select('SELECT * FROM feeds ORDER BY rowid').map(_rowFeed).toList();
       if (feeds.isEmpty) {
         feeds = List.of(suggestedFeeds);
-        _saveFeeds();
+        await _saveFeeds();
       }
-      chat.addAll(
-        _db!
-            .select(
-              'SELECT role,content FROM messages ORDER BY id DESC LIMIT 32',
-            )
-            .toList()
-            .reversed
-            .map(
-              (r) => {
-                'role': r['role'] as String,
-                'content': r['content'] as String,
-              },
-            ),
-      );
+      _loadConversations(legacy: true);
+      _loadBriefings();
+      _loadBookmarks();
+      _loadHistory();
       game = ChessGame();
       await _scanModels();
       _readArticles();
       await _prune(force: true);
-      _schedule();
       await detectAccelerators();
-      if (Platform.isAndroid) {
-        try {
-          apiKey =
-              await const FlutterSecureStorage().read(key: 'vamjoke.apiKey') ??
-              '';
-        } catch (_) {
-          /* OS keystore unavailable */
+      // Secrets: Android/Windows use the OS keystore; development platforms
+      // keep them in memory only, unless an older build stored one in settings.
+      apiKey = await secrets.read('online');
+      if (apiKey.isEmpty) {
+        // Migrate a key an older build stored in the plain settings table.
+        final legacyKey = _setting('apiKey') ?? '';
+        if (legacyKey.isNotEmpty) {
+          apiKey = legacyKey;
+          await secrets.write('online', legacyKey);
+          _db.execute('DELETE FROM settings WHERE k=?', ['apiKey']);
         }
       }
-      if (!Platform.isAndroid && !Platform.isWindows) {
-        apiKey = _setting('apiKey') ?? '';
+      onlineConsent = _setting('onlineConsent') == 'true' || _setting('onlineConsent') == '1';
+      searchProvider = _setting('searchProvider') ?? 'none';
+      searchEndpoint = _setting('searchEndpoint') ?? '';
+      searchApiKey = await secrets.read('search');
+      if (searchApiKey.isEmpty) {
+        final legacy = _setting('searchApiKey') ?? '';
+        if (legacy.isNotEmpty) {
+          searchApiKey = legacy;
+          await secrets.write('search', legacy);
+          _db.execute('DELETE FROM settings WHERE k=?', ['searchApiKey']);
+        }
       }
+      _configureProviders();
+      _localProvider = LocalGgufProvider(
+        resolvedPath: () => _localPath,
+        headerOf: () => models.where((m) => m.path == activeModel).firstOrNull?.info,
+        settings: _runtimeSettings(),
+        nativeLibraryPath: _nativeLibraryPath,
+        requireNativePlatform: testRuntimeLibrary == null,
+      )..onState = (state) {
+          modelState = state;
+        };
+      _localProvider.onSupport = (text) {
+        engineSupport = text;
+      };
+      _aiService = AiService(local: _localProvider, online: _onlineProvider);
+      _scheduler = SyncScheduler(onTick: _onSchedulerTick)..start();
+      showOnboarding = _setting('onboardingDone') != 'true';
       ready = true;
       status = articles.isEmpty
           ? 'Your feed is quiet. Add a source or sync now.'
@@ -329,104 +361,53 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  Feed _rowFeed(Row row) => Feed(
+        name: row['name'] as String? ?? 'Feed',
+        url: row['url'] as String,
+        enabled: (row['enabled'] as int? ?? 1) == 1,
+        topic: row['topic'] as String? ?? 'Technology',
+        category: row['category'] as String? ?? '',
+        priority: row['priority'] as int? ?? 1,
+        intervalMinutes: row['interval_minutes'] as int? ?? 120,
+        reliability: (row['reliability'] as num?)?.toDouble() ?? 0.5,
+        kind: row['kind'] as String? ?? 'rss',
+        lastOk: _dateFrom(row['last_ok']),
+        lastError: row['last_error'] as String?,
+      );
+
+  static DateTime? _dateFrom(Object? v) =>
+      v is int && v > 0 ? DateTime.fromMillisecondsSinceEpoch(v) : null;
+
+  // Error text ----------------------------------------------------------------
   static String _errText(Object e) {
-    final s = e
-        .toString()
-        .replaceFirst(RegExp(r'^(FormatException|Exception|StateError): '), '');
+    final s = e.toString().replaceFirst(
+        RegExp(r'^(FormatException|Exception|StateError|ProviderException|ClientException|DatabaseException): '), '');
     return s.length > 600 ? '${s.substring(0, 600)}…' : s;
   }
 
   String _human(Object e) {
     final s = _errText(e);
     final lower = s.toLowerCase();
-    if (lower.contains('socketexception') || lower.contains('clientexception'))
+    if (lower.contains('socketexception') || lower.contains('clientexception')) {
       return 'You appear to be offline. Saved stories and local models still work.';
-    if (lower.contains('timeout')) return 'The request timed out. Try again.';
-    if (s.contains('401') || s.contains('403'))
-      return 'The provider rejected the API key or request permissions.';
-    if (s.contains('429'))
-      return 'The provider is rate limiting requests. Try again later.';
-    if (lower.contains('out of memory') ||
-        lower.contains('failed to allocate') ||
-        lower.contains('bad_alloc') ||
-        lower.contains('cannot allocate'))
-      return 'Not enough memory for this model and context. Close other apps or reduce context.';
-    // llama.cpp messages that mean "this file, not this device".
-    if (lower.contains('unknown model architecture') ||
-        lower.contains('unsupported model architecture') ||
-        lower.contains('unsupported architecture') ||
-        lower.contains('please specify the architecture')) {
-      final arch = RegExp(
-        "architecture\\s*[=:]?\\s*str?['\"]?([a-z0-9_-]+)",
-      ).firstMatch(lower)?.group(1);
-      return arch == null
-          ? 'This GGUF uses a model architecture the bundled runtime does not know. The runtime in this build cannot run it.'
-          : 'The bundled runtime has no model graph for architecture “$arch”. This build of Vamjoke News cannot run that architecture.';
     }
-    if (lower.contains('ggufv1 is no longer supported')) {
-      return 'This file uses the old GGUF v1 format, which llama.cpp no longer reads. Re-convert it with llama.cpp convert_hf_to_gguf.py.';
-    }
-    if (lower.contains('bad gguf version') ||
-        lower.contains('gguf version') ||
-        lower.contains('only supports up to version')) {
-      final v = RegExp(r'version\s+(\d+)').firstMatch(lower)?.group(1);
-      return 'This file uses a GGUF version the bundled runtime does not read'
-          '${v == null ? '' : ' (v$v)'}. Re-export it with a current llama.cpp.';
-    }
-    if (lower.contains('invalid magic characters')) {
-      return 'This file does not start with the GGUF header. It is not a llama.cpp model — re-download or re-convert it.';
-    }
-    if (lower.contains('unsupported gguf') ||
-        lower.contains('invalid magic') ||
-        lower.contains('not a gguf') ||
-        lower.contains('bad magic')) {
-      return 'This file is not a valid GGUF model. Re-download or re-convert it (for example with llama.cpp convert_hf_to_gguf.py).';
-    }
-    if (lower.contains('failed to open gguf')) {
-      return 'The GGUF file could not be opened by the runtime. If this is a split model, import every shard into app storage.';
-    }
-    if (lower.contains('failed to load model') ||
-        lower.contains('load model failed')) {
-      return 'llama.cpp could not load this GGUF. The file may be corrupt, an unsupported architecture, or this device is low on memory.';
-    }
-    if (lower.contains('failed to open')) {
-      // The library loader reports "failed to open <path>" when libllama.so
-      // or one of its ggml backends cannot be loaded. A missing GGUF file
-      // surfaces as "no such file" (handled below) or "failed to open gguf".
-      if (RegExp(r'lib(llama|ggml)[^\\s]*\.(so|dll|dylib)').hasMatch(lower)) {
-        return 'The llama.cpp runtime library could not be loaded on this device. '
-            'If you built with a GPU/DSP AAR, try the CPU-only build.';
-      }
-      return 'The GGUF file could not be opened. Import it again from the Local models page.';
-    }
-    if (lower.contains('no such file')) {
-      return 'The GGUF file could not be opened. Import it again from the Local models page.';
-    }
-    if (lower.contains('failed to create context') ||
-        lower.contains('failed to initialize') ||
-        lower.contains('n_ctx')) {
-      return 'The model loaded, but its context could not be created. Lower the context window in Settings.';
-    }
-    if (lower.contains('cpu op') || lower.contains('unsupported cpu')) {
-      return 'This device’s CPU lacks an instruction this runtime needs.';
-    }
+    if (lower.contains('timeout') || lower.contains('timed out')) return 'The request timed out. Try again.';
+    if (s.contains('401') || s.contains('403')) return 'The provider rejected the API key or request permissions.';
+    if (s.contains('429')) return 'The provider is rate limiting requests. Try again later.';
+    final engine = humanizeEngineError(e);
+    if (engine != s) return engine;
     return s.length > 220 ? '${s.substring(0, 220)}…' : s;
   }
 
-  String? _setting(String key) =>
-      _db?.select('SELECT v FROM settings WHERE k=?', [key]).firstOrNull?['v']
-          as String?;
-  /// Older builds stored header values JSON-quoted; tolerate both forms.
+  // Settings ------------------------------------------------------------------
+  String? _setting(String key) => _database?.getSetting(key);
   String _unquote(String value) =>
-      value.length >= 2 && value.startsWith('"') && value.endsWith('"')
-      ? value.substring(1, value.length - 1)
-      : value;
-  void _setSetting(String key, Object? value) => _db?.execute(
-    'INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)',
-    [key, value is String ? value : jsonEncode(value)],
-  );
+      value.length >= 2 && value.startsWith('"') && value.endsWith('"') ? value.substring(1, value.length - 1) : value;
+  void _setSetting(String key, Object? value) =>
+      _database?.setSetting(key, value is String ? value : jsonEncode(value));
+
   void _persist() {
-    if (_db == null) return;
+    if (_database == null) return;
     _setSetting('config', {
       'provider': provider,
       'apiUrl': apiUrl,
@@ -443,8 +424,6 @@ class AppStore extends ChangeNotifier {
       'temperature': temperature,
       'useAccelerator': useAccelerator,
     });
-    if (!Platform.isAndroid && !Platform.isWindows)
-      _setSetting('apiKey', apiKey);
     notifyListeners();
   }
 
@@ -459,7 +438,7 @@ class AppStore extends ChangeNotifier {
     wifiOnly = pick('wifiOnly', wifiOnly);
     batterySafe = pick('batterySafe', batterySafe);
     interval = pick('interval', interval).clamp(1, 30);
-    retention = pick('retention', retention).clamp(1, 7);
+    retention = pick('retention', retention).clamp(1, 14);
     contextSize = pick('contextSize', contextSize).clamp(512, 8192);
     threads = pick('threads', threads).clamp(1, 8);
     maxTokens = pick('maxTokens', maxTokens).clamp(32, 1024);
@@ -487,110 +466,166 @@ class AppStore extends ChangeNotifier {
     if (provider != null) this.provider = provider;
     if (apiUrl != null) this.apiUrl = apiUrl.trim();
     if (apiModel != null) this.apiModel = apiModel.trim();
+    final wasEmpty = this.apiKey.isEmpty;
     if (apiKey != null) {
       this.apiKey = apiKey.trim();
-      if (Platform.isAndroid)
-        const FlutterSecureStorage()
-            .write(key: 'vamjoke.apiKey', value: this.apiKey)
-            .catchError((_) => null);
+      unawaited(secrets.write('online', this.apiKey));
+      // Typing a key for the first time is an explicit opt-in to the online
+      // provider; the user can switch back to Local at any time.
+      if (wasEmpty && this.apiKey.isNotEmpty && provider == 'local' && this.apiModel.isNotEmpty) {
+        provider = 'openai';
+      }
+      // The key never goes into the settings table / database: on desktop
+      // it is read back from the keystore on the next launch.
+      if (_database != null) {
+        _db.execute('DELETE FROM settings WHERE k=?', ['apiKey']);
+      }
     }
     if (autoCollect != null) this.autoCollect = autoCollect;
     if (notifications != null) this.notifications = notifications;
     if (wifiOnly != null) this.wifiOnly = wifiOnly;
     if (batterySafe != null) this.batterySafe = batterySafe;
-    if (interval != null) this.interval = interval;
-    if (retention != null) this.retention = retention;
-    if (contextSize != null) this.contextSize = contextSize;
-    if (threads != null) this.threads = threads;
-    if (maxTokens != null) this.maxTokens = maxTokens;
-    if (temperature != null) this.temperature = temperature;
+    if (interval != null) this.interval = interval.clamp(1, 30);
+    if (retention != null) this.retention = retention.clamp(1, 14);
+    if (contextSize != null) this.contextSize = contextSize.clamp(512, 8192);
+    if (threads != null) this.threads = threads.clamp(1, 8);
+    if (maxTokens != null) this.maxTokens = maxTokens.clamp(32, 1024);
+    if (temperature != null) this.temperature = temperature.clamp(0, 1.5);
     if (useAccelerator != null) {
       this.useAccelerator = useAccelerator;
-      // Backend switch needs a fresh engine on the next load.
-      if (activeModel != null && !generating) unawaited(_disposeLocal());
+      if (activeModel != null && !generating) unawaited(_localProvider.unload());
     }
+    _configureProviders();
     _persist();
-    _schedule();
     unawaited(detectAccelerators());
   }
 
-  void _schedule() {
-    _timer?.cancel();
-    _timer = Timer.periodic(const Duration(minutes: 15), (_) async {
-      final before = articles.length;
-      await _prune();
-      if (ready) {
-        _readArticles();
-        if (articles.length != before || autoCollect) notifyListeners();
-      }
-      if (autoCollect &&
-          DateTime.now().difference(
-                DateTime.tryParse(lastSync) ??
-                    DateTime.fromMillisecondsSinceEpoch(0),
-              ) >=
-              Duration(days: interval)) {
-        await sync();
-      }
-    });
+  /// Whether the online provider is fully configured (key, model, endpoint).
+  bool get onlineConfigured {
+    final online = _onlineProvider;
+    if (online == null) return false;
+    final safe = SafeHttp.safeEndpoint(apiUrl, allowLocalhost: true);
+    if (safe == null) return false;
+    final h = Uri.parse(safe).host;
+    final local = h == 'localhost' || h == '127.0.0.1';
+    return apiModel.trim().isNotEmpty && (apiKey.isNotEmpty || local);
   }
 
+  /// Whether any AI engine can answer right now.
+  bool get aiConfigured => _preferLocal ? hasLocalModel : onlineConfigured;
+
+  void _configureProviders() {
+    final online = OpenAiCompatibleProvider(
+      client: _http,
+      endpoint: apiUrl,
+      model: apiModel,
+      apiKey: apiKey,
+    );
+    _onlineProvider = online;
+    if (_aiService != null) {
+      _aiService!.online = online;
+    }
+  }
+
+  LlamaRuntimeSettings _runtimeSettings() => LlamaRuntimeSettings(
+        contextSize: contextSize,
+        threads: threads,
+        batterySafe: batterySafe,
+        acceleratorEnabled: useAccelerator && acceleratorAvailable,
+        acceleratorProbed: _probeDone || !acceleratorAvailable,
+        temperature: temperature,
+        maxTokens: maxTokens,
+      );
+
+  /// App data folder (database, models, backups) — null before init.
+  String? get supportDirectory => _support?.path;
+
+  /// Schema / SQLite / FTS5 details of the open database.
+  DatabaseInfo? get databaseInfo => _database?.info();
+
+  /// Creates a consistent copy of the database in `<support>/backups`.
+  Future<String?> createBackup() async {
+    try {
+      final path = await _database?.createBackup();
+      status = path == null ? 'Backup failed.' : 'Backup saved: ${p.basename(path)}';
+      notifyListeners();
+      return path;
+    } catch (e) {
+      status = 'Backup failed: ${_human(e)}';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  /// Runs SQLite's `PRAGMA integrity_check` and reports the result in [status].
+  bool runIntegrityCheck() {
+    try {
+      final ok = _database?.checkIntegrity() ?? false;
+      status = ok ? 'Database check: ok' : 'Database check found a problem. A backup was kept.';
+      notifyListeners();
+      return ok;
+    } catch (e) {
+      status = 'Database check failed: ${_human(e)}';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Runs SQLite's `PRAGMA integrity_check`; true when the database is sound.
+  bool integrityOk() {
+    try {
+      return _database?.checkIntegrity() ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Lifecycle -----------------------------------------------------------------
   bool _disposed = false;
   void disposeResources() {
     if (_disposed) return;
     _disposed = true;
-    _timer?.cancel();
+    _scheduler?.stop();
     _debounce?.cancel();
-    _idleTimer?.cancel();
-    _idleTimer = null;
-    _disposeLocal();
+    unawaited(_localProvider.dispose());
     if (_httpReady) _http.close();
-    _db?.dispose();
-    _db = null;
+    _database?.close();
+    _database = null;
     super.dispose();
   }
 
-  Article _rowArticle(Row r) => Article(
-    id: r['id'] as String,
-    title: r['title'] as String,
-    url: r['url'] as String,
-    source: r['source'] as String? ?? 'RSS',
-    published: DateTime.fromMillisecondsSinceEpoch(r['published'] as int? ?? 0),
-    created: DateTime.fromMillisecondsSinceEpoch(r['created'] as int),
-    topic: r['topic'] as String? ?? 'Technology',
-    summary: r['summary'] as String? ?? '',
-  );
+  // Articles ------------------------------------------------------------------
   void _readArticles() {
-    articles = _db!
-        .select(
-          'SELECT * FROM articles ORDER BY COALESCE(published,created) DESC LIMIT 250',
-        )
-        .map(_rowArticle)
-        .toList();
-    saved = _db!
-        .select('SELECT * FROM articles WHERE saved=1 ORDER BY created DESC')
-        .map(_rowArticle)
-        .toList();
+    if (_database == null) return;
+    articles = _db.select('SELECT * FROM articles ORDER BY COALESCE(published,created) DESC LIMIT 250').map(rowToArticle).toList();
+    saved = _db.select('SELECT * FROM articles WHERE saved=1 ORDER BY created DESC').map(rowToArticle).toList();
     aiBriefs
       ..clear()
-      ..addEntries(
-        _db!
-            .select('SELECT id, text FROM briefs')
-            .map((r) => MapEntry(r['id'] as String, r['text'] as String)),
-      );
+      ..addEntries(_db.select('SELECT id, text FROM briefs').map((r) => MapEntry(r['id'] as String, r['text'] as String)));
+    notes.clear();
+    for (final r in _db.select('SELECT article_id, note FROM article_notes')) {
+      notes[r['article_id'] as String] = r['note'] as String? ?? '';
+    }
+    _loadBookmarks();
     _applyFilters();
+  }
+
+  void _loadBookmarks() {
+    if (_database == null) return;
+    bookmarkedIds
+      ..clear()
+      ..addAll(_db.select('SELECT article_id FROM bookmarks').map((r) => r['article_id'] as String));
+    for (final r in _db.select('SELECT id FROM articles WHERE saved=1')) {
+      bookmarkedIds.add(r['id'] as String);
+    }
   }
 
   void _applyFilters() {
     final words = search.trim().toLowerCase();
     filtered = articles
-        .where(
-          (a) =>
-              (topic == 'All' || a.topic == topic) &&
-              (words.isEmpty ||
-                  '${a.title} ${a.summary} ${a.source} ${a.topic}'
-                      .toLowerCase()
-                      .contains(words)),
-        )
+        .where((a) =>
+            (topic == 'All' || a.topic == topic) &&
+            (words.isEmpty || '${a.title} ${a.summary} ${a.source} ${a.topic}'.toLowerCase().contains(words)))
         .toList();
     notifyListeners();
   }
@@ -606,27 +641,35 @@ class AppStore extends ChangeNotifier {
     _debounce = Timer(const Duration(milliseconds: 180), _applyFilters);
   }
 
+  // Topics & feeds --------------------------------------------------------------
   Future<void> _saveTopics() async {
-    _db!.execute('DELETE FROM topics');
+    if (_database == null) return;
+    _db.execute('DELETE FROM topics');
     for (final t in topics) {
-      _db!.execute('INSERT INTO topics VALUES(?,?,?,?)', [
-        t.name,
-        t.query,
-        t.icon,
-        t.enabled ? 1 : 0,
-      ]);
+      _db.execute('INSERT INTO topics(name,query,icon,enabled) VALUES(?,?,?,?)', [t.name, t.query, t.icon, t.enabled ? 1 : 0]);
     }
   }
 
   Future<void> _saveFeeds() async {
-    _db!.execute('DELETE FROM feeds');
+    if (_database == null) return;
+    _db.execute('DELETE FROM feeds');
     for (final f in feeds) {
-      _db!.execute('INSERT OR REPLACE INTO feeds VALUES(?,?,?,?)', [
-        f.url,
-        f.name,
-        f.topic,
-        f.enabled ? 1 : 0,
-      ]);
+      _db.execute(
+        'INSERT OR REPLACE INTO feeds(url,name,topic,enabled,category,priority,interval_minutes,last_ok,last_error,reliability,kind) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+        [
+          f.url,
+          f.name,
+          f.topic,
+          f.enabled ? 1 : 0,
+          f.category,
+          f.priority,
+          f.intervalMinutes,
+          f.lastOk?.millisecondsSinceEpoch,
+          f.lastError,
+          f.reliability,
+          f.kind,
+        ],
+      );
     }
   }
 
@@ -641,9 +684,7 @@ class AppStore extends ChangeNotifier {
 
   void addTopic(String name, String query, {String icon = '#'}) {
     if (name.trim().isEmpty || query.trim().isEmpty) return;
-    topics.removeWhere(
-      (t) => t.name.toLowerCase() == name.trim().toLowerCase(),
-    );
+    topics.removeWhere((t) => t.name.toLowerCase() == name.trim().toLowerCase());
     topics.insert(0, Topic(name.trim(), query.trim(), icon, enabled: true));
     _saveTopics();
     notifyListeners();
@@ -655,231 +696,68 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  void addFeed(String name, String url, String topic) {
-    final parsed = Uri.tryParse(url.trim());
-    if (name.trim().isEmpty ||
-        !validUrl(url) ||
-        parsed == null ||
-        parsed.userInfo.isNotEmpty ||
-        parsed.host.toLowerCase() == 'localhost' ||
-        parsed.host.startsWith('127.') ||
-        parsed.host.startsWith('192.168.') ||
-        parsed.host.startsWith('10.') ||
-        parsed.host.endsWith('.local') ||
-        feeds.any((f) => f.url == url.trim())) {
+  /// Adds a source. Only public HTTP(S) URLs are accepted; duplicates and
+  /// private hosts are rejected.
+  void addFeed(String name, String url, String topic, {String? kind}) {
+    final cleanUrl = url.trim();
+    final parsed = Uri.tryParse(cleanUrl);
+    final valid = validUrl(cleanUrl) &&
+        parsed != null &&
+        parsed.userInfo.isEmpty &&
+        SafeHttp.safeFeedUrl(cleanUrl) != null;
+    if (name.trim().isEmpty || !valid || feeds.any((f) => f.url == cleanUrl)) {
       status = 'Enter a source name and a valid RSS/Atom HTTP(S) URL.';
       notifyListeners();
       return;
     }
-    feeds.add(Feed(name: name.trim(), url: url.trim(), topic: topic));
+    feeds.add(Feed(
+      name: name.trim(),
+      url: cleanUrl,
+      topic: topic,
+      kind: kind ?? _kindFor(cleanUrl),
+    ));
     _saveFeeds();
     notifyListeners();
+  }
+
+  static String _kindFor(String url) {
+    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    if (host == 'api.github.com' || (host.contains('github.com') && url.contains('/releases'))) return 'github';
+    return 'rss';
   }
 
   void toggleFeed(String url) {
     final i = feeds.indexWhere((f) => f.url == url);
     if (i < 0) return;
-    final f = feeds[i];
-    feeds[i] = Feed(
-      name: f.name,
-      url: f.url,
-      enabled: !f.enabled,
-      topic: f.topic,
-    );
+    feeds[i] = feeds[i].copyWith(enabled: !feeds[i].enabled);
     _saveFeeds();
     notifyListeners();
   }
 
   void removeFeed(String url) {
     feeds.removeWhere((f) => f.url == url);
+    feedErrors.remove(url);
     _saveFeeds();
     notifyListeners();
   }
 
-  Future<String?> _cachedGet(String url, {bool bypass = false}) async {
-    if (_db == null) return null;
-    final now = DateTime.now().millisecondsSinceEpoch, key = url;
-    final row = _db!.select('SELECT body,expires FROM cache WHERE key=?', [
-      key,
-    ]).firstOrNull;
-    if (row != null && !bypass && (row['expires'] as int) > now) {
-      _db!.execute('UPDATE cache SET used=? WHERE key=?', [now, key]);
-      return row['body'] as String;
-    }
-    final parsed = Uri.tryParse(url);
-    if (parsed == null || (parsed.scheme != 'https' && parsed.scheme != 'http'))
-      throw const FormatException('Invalid feed URL');
-    if (parsed.userInfo.isNotEmpty ||
-        parsed.host.toLowerCase() == 'localhost' ||
-        parsed.host.startsWith('127.') ||
-        parsed.host == '0.0.0.0' ||
-        parsed.host.endsWith('.local') ||
-        parsed.host.startsWith('10.') ||
-        parsed.host.startsWith('192.168.') ||
-        parsed.host == '169.254.169.254')
-      throw const FormatException('Feed URL must be a public HTTP(S) address');
-    final headers = {
-      'User-Agent': 'VamjokeNews/1.0 (RSS reader; respectful caching)',
-      'Accept':
-          'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
-      'If-Modified-Since': _setting('http-date:$key') ?? '',
-      'If-None-Match': _unquote(_setting('http-etag:$key') ?? ''),
-    }..removeWhere((_, value) => value.isEmpty);
-    final response = await _http
-        .get(parsed, headers: headers)
-        .timeout(const Duration(seconds: 18));
-    if (response.statusCode == 304 &&
-        row != null &&
-        (row['expires'] as int) >
-            now - const Duration(days: 2).inMilliseconds) {
-      _db!.execute('UPDATE cache SET expires=?,used=? WHERE key=?', [
-        now + const Duration(hours: 8).inMilliseconds,
-        now,
-        key,
-      ]);
-      return row['body'] as String;
-    }
-    if (response.statusCode < 200 || response.statusCode >= 300)
-      throw http.ClientException('Feed returned HTTP ${response.statusCode}');
-    if (response.headers['last-modified'] != null)
-      _setSetting('http-date:$key', response.headers['last-modified']);
-    if (response.headers['etag'] != null)
-      _setSetting('http-etag:$key', response.headers['etag']);
-    if (response.bodyBytes.length > 6000000)
-      throw const FormatException('Feed exceeds the 6 MB safety limit');
-    final text = utf8.decode(response.bodyBytes, allowMalformed: true);
-    // Avoid pinning an error page or HTML challenge in the cache.
-    if (!text.contains('<rss') &&
-        !text.contains('<feed') &&
-        !text.contains('<rdf:RDF'))
-      throw const FormatException('This URL did not return RSS or Atom');
-    _db!.execute(
-      'INSERT OR REPLACE INTO cache(key,body,expires,used) VALUES(?,?,?,?)',
-      [key, text, now + const Duration(hours: 8).inMilliseconds, now],
-    );
-    return text;
+  /// Updates a source's metadata (topic, priority, interval, enabled).
+  void updateFeed(Feed feed) {
+    final i = feeds.indexWhere((f) => f.url == feed.url);
+    if (i < 0) return;
+    feeds[i] = feed;
+    _saveFeeds();
+    notifyListeners();
   }
 
-  List<Map<String, String>> _parseFeed(String body, Feed feed) {
-    try {
-      return _rssXml(body, feed);
-    } catch (_) {
-      return [];
-    }
-  }
-
-  List<Map<String, String>> _rssXml(String raw, Feed feed) {
-    String decode(String s) => s
-        .replaceAll(RegExp(r'<!\[CDATA\[([\s\S]*?)\]\]>'), r'$1')
-        .replaceAll('&amp;', '&')
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&#39;', "'")
-        .replaceAll('&apos;', "'")
-        .replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) {
-          try {
-            return String.fromCharCode(int.parse(m[1]!, radix: 16));
-          } catch (_) {
-            return '';
-          }
-        })
-        .replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
-          try {
-            return String.fromCharCode(int.parse(m[1]!));
-          } catch (_) {
-            return '';
-          }
-        });
-    String tag(String s, String name) {
-      final m = RegExp(
-        '<$name(?:\\s[^>]*)?>([\\s\\S]*?)</$name>',
-        caseSensitive: false,
-      ).firstMatch(s);
-      return m == null
-          ? ''
-          : decode(
-              m[1]!
-                  .replaceAll(RegExp(r'<[^>]+>'), ' ')
-                  .replaceAll(RegExp(r'\s+'), ' ')
-                  .trim(),
-            );
-    }
-
-    String link(String s) {
-      final m = RegExp(
-        r'<link[^>]*href\s*=\s*["'
-        ']([^"'
-        ']+)',
-        caseSensitive: false,
-      ).firstMatch(s);
-      return m?[1] ?? tag(s, 'link');
-    }
-
-    final chunks = raw
-        .split(
-          RegExp(
-            r'<item(?:\s[^>]*)?>|<entry(?:\s[^>]*)?>',
-            caseSensitive: false,
-          ),
-        )
-        .skip(1);
-    final out = <Map<String, String>>[];
-    for (final s in chunks) {
-      final title = tag(s, 'title'), url = link(s).trim();
-      if (title.isEmpty || !validUrl(url)) continue;
-      out.add({
-        'title': title,
-        'url': url,
-        'summary': tag(s, 'description').isEmpty
-            ? tag(s, 'summary').isEmpty
-                  ? tag(s, 'content')
-                  : tag(s, 'summary')
-            : tag(s, 'description'),
-        'published': tag(s, 'pubDate').isEmpty
-            ? tag(s, 'published').isEmpty
-                  ? tag(s, 'updated')
-                  : tag(s, 'published')
-            : tag(s, 'pubDate'),
-        'source': tag(s, 'source'),
-      });
-      if (out.length >= 35) break;
-    }
-    return out;
-  }
-
-  /// The publisher name for a parsed item: its `<source>` tag when present,
-  /// otherwise the feed name (or the publisher's domain for search results).
-  String _itemSource(Map<String, String> item, String fallback) {
-    final s = (item['source'] ?? '').trim();
-    return s.isNotEmpty ? s : fallback;
-  }
-
-  /// A readable publisher name derived from an article URL, e.g. theverge.com.
-  String _publisherFromUrl(Uri uri) {
-    var host = uri.host.toLowerCase();
-    if (host.startsWith('www.')) host = host.substring(4);
-    if (host.isEmpty) return 'Web';
-    final parts = host.split('.');
-    if (parts.length >= 3 && (parts[0] == 'm' || parts[0] == 'amp')) {
-      host = parts.sublist(1).join('.');
-    }
-    return host;
-  }
-
-  /// Guard against a sync that never settles (e.g. a platform HTTP call that
-  /// hangs on a flaky mobile network). Without it [busy] stays true forever
-  /// and every Sync tap is a silent no-op until the app is restarted.
+  // Synchronisation -------------------------------------------------------------
   DateTime? _syncStarted;
+
   Future<void> sync({bool bypass = false, String? specificUrl}) async {
-    // A previous sync that overran its hard limit is treated as dead so the
-    // button can never be locked out for the rest of the session.
-    if (busy &&
-        _syncStarted != null &&
-        DateTime.now().difference(_syncStarted!) > const Duration(minutes: 3)) {
+    if (busy && _syncStarted != null && DateTime.now().difference(_syncStarted!) > const Duration(minutes: 3)) {
       busy = false;
     }
-    if (busy || !ready || _db == null) {
+    if (busy || !ready || _database == null) {
       if (!ready) status = 'Still starting up — try again in a moment.';
       notifyListeners();
       return;
@@ -890,109 +768,71 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
     var added = 0, failed = 0, found = 0, fromCache = 0;
     try {
-      final selected = feeds
-          .where(
-            (f) => f.enabled && (specificUrl == null || f.url == specificUrl),
-          )
-          .toList();
+      final selected = feeds.where((f) => f.enabled && (specificUrl == null || f.url == specificUrl)).toList();
       final enabledTopics = topics.where((t) => t.enabled).toList();
       if (selected.isEmpty && enabledTopics.isEmpty) {
         status = 'Enable a topic or a feed first.';
         return;
       }
+      final fetcher = _FetchAdapter(this, bypass: bypass);
+      final rss = RssSourceAdapter(fetcher);
+      final hn = HackerNewsAdapter(fetcher);
+      final github = GithubAdapter(fetcher);
+      final gnews = GoogleNewsAdapter(fetcher);
       for (final f in selected) {
+        final cacheKey = 'cache-hit:${f.url}';
         try {
-          final before = _db!.select('SELECT expires FROM cache WHERE key=?', [
-            f.url,
-          ]).firstOrNull;
-          final text = await _cachedGet(f.url, bypass: bypass);
-          if (text == null) continue;
-          final cached =
-              before != null &&
-              (before['expires'] as int) >
-                  DateTime.now().millisecondsSinceEpoch;
-          if (cached) fromCache++;
-          for (final item in _parseFeed(text, f)) {
-            found++;
-            final uri = Uri.tryParse(item['url']!) ?? Uri();
-            if (!validUrl(uri.toString())) continue;
-            final id = _id(storyKey(uri));
-            final pub =
-                DateTime.tryParse(item['published'] ?? '') ?? DateTime.now();
-            _db!.execute(
-              'INSERT OR IGNORE INTO articles(id,url,title,source,published,created,topic,summary) VALUES(?,?,?,?,?,?,?,?)',
-              [
-                id,
-                cleanArticleUrl(uri.toString()),
-                item['title']!,
-                _itemSource(item, f.name),
-                pub.millisecondsSinceEpoch,
-                DateTime.now().millisecondsSinceEpoch,
-                feedTopicFor(f, topics),
-                item['summary']!,
-              ],
-            );
-            if (_db!.updatedRows > 0) added++;
+          final List<RawItem> items;
+          switch (f.kind) {
+            case 'hackernews':
+              items = await hn.fetch(f);
+              break;
+            case 'github':
+              items = await github.fetch(f);
+              break;
+            default:
+              items = await rss.fetch(f);
           }
-        } catch (_) {
+          if (_setting(cacheKey) == '1') fromCache++;
+          for (final item in items) {
+            found++;
+            if (_storeItem(item, f, feedTopicFor(f, topics))) added++;
+          }
+          _markFeed(f, ok: true);
+          feedErrors.remove(f.url);
+        } catch (e) {
           failed++;
+          feedErrors[f.url] = _errText(e);
+          _markFeed(f, ok: false, error: _errText(e));
         }
       }
-      // Google News RSS is a free, keyless search API; no model or API key needed.
       for (final t in enabledTopics) {
-        final url =
-            'https://news.google.com/rss/search?q=${Uri.encodeQueryComponent('${t.query} when:${retention}d')}&hl=en-US&gl=US&ceid=US:en';
         try {
-          final text = await _cachedGet(url, bypass: bypass);
-          if (text == null) continue;
-          for (final item in _parseFeed(
-            text,
-            Feed(name: 'Google News', url: url, topic: t.name),
-          )) {
+          final items = await gnews.fetch(t, days: retention);
+          if (items.isEmpty) continue;
+          for (final item in items) {
             found++;
-            final uri = Uri.tryParse(item['url']!);
-            if (uri == null) continue;
-            final title = item['title']!.replaceFirst(
-              RegExp(r' - [^-]{2,40}$'),
-              '',
-            );
-            final id = _id(storyKey(uri));
-            final pub =
-                DateTime.tryParse(item['published'] ?? '') ?? DateTime.now();
-            _db!.execute(
-              'INSERT OR IGNORE INTO articles(id,url,title,source,published,created,topic,summary) VALUES(?,?,?,?,?,?,?,?)',
-              [
-                id,
-                uri.toString(),
-                title,
-                _itemSource(item, _publisherFromUrl(uri)),
-                pub.millisecondsSinceEpoch,
-                DateTime.now().millisecondsSinceEpoch,
-                t.name,
-                '',
-              ],
-            );
-            if (_db!.updatedRows > 0) added++;
+            if (_storeItem(item, Feed(name: 'Google News', url: '', topic: t.name), t.name)) added++;
           }
-        } catch (_) {
+        } catch (e) {
           failed++;
+          feedErrors['topic:${t.name}'] = _errText(e);
         }
       }
       final now = DateTime.now();
-      _db!.execute('DELETE FROM cache WHERE expires < ?', [
-        now.millisecondsSinceEpoch - const Duration(days: 2).inMilliseconds,
-      ]);
-      _db!.execute(
-        'DELETE FROM cache WHERE key IN (SELECT key FROM cache ORDER BY used DESC LIMIT -1 OFFSET 48)',
-      );
+      _db.execute('DELETE FROM cache WHERE expires < ?', [now.millisecondsSinceEpoch - const Duration(days: 2).inMilliseconds]);
+      _db.execute('DELETE FROM cache WHERE key IN (SELECT key FROM cache ORDER BY used DESC LIMIT -1 OFFSET 48)');
+      // Group stories covered by several sources and refresh importance.
+      _recluster();
       await _prune();
       _readArticles();
       lastSync = now.toIso8601String();
       _setSetting('lastSync', lastSync);
+      _recordSync(now, found: found, added: added, failed: failed);
       status = failed == 0
           ? 'Synced $added new of $found stories${fromCache > 0 ? ' · $fromCache cached feed${fromCache == 1 ? '' : 's'}' : ''}.'
           : 'Synced $added new stories. $failed source${failed == 1 ? '' : 's'} could not be reached; cached stories are still available.';
-      if (notifications && added > 0) _notify(added);
+      if (notifications && added > 0) unawaited(notifier.notifyDigest(added));
     } catch (e) {
       status = 'Sync stopped safely: ${_human(e)}';
     } finally {
@@ -1002,87 +842,262 @@ class AppStore extends ChangeNotifier {
     }
   }
 
-  void _notify(int count) {
-    if (syncCounter == 0) {
-      syncCounter = DateTime.now().millisecondsSinceEpoch ~/ 1000 % 100000;
-    }
+  /// Assigns story clusters among the newest articles (cross-source coverage)
+  /// and boosts importance for clustered stories.
+  void _recluster() {
     try {
-      final plugin = FlutterLocalNotificationsPlugin();
-      plugin.initialize(
-        const InitializationSettings(
-          android: AndroidInitializationSettings('@mipmap/ic_launcher'),
-        ),
-      );
-      plugin.show(
-        ++syncCounter,
-        'Vamjoke News',
-        '$count new ${count == 1 ? 'story is' : 'stories are'} waiting in your digest.',
-        const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'vamjoke_digest',
-            'Digest ready',
-            channelDescription: 'Local notifications after a news sync',
-            importance: Importance.defaultImportance,
-          ),
-        ),
-      );
+      final recent = _db.select('SELECT * FROM articles ORDER BY COALESCE(published,created) DESC LIMIT 120').map(rowToArticle).toList();
+      if (recent.isEmpty) return;
+      final ids = assignClusters(recent);
+      final counts = <String, int>{};
+      for (final c in ids) {
+        counts[c] = (counts[c] ?? 0) + 1;
+      }
+      for (var i = 0; i < recent.length; i++) {
+        final a = recent[i];
+        final cluster = counts[ids[i]]! > 1 ? ids[i] : null;
+        final score = computeImportance(
+          published: a.published,
+          now: DateTime.now(),
+          sourceReliability: feeds.where((f) => f.url == a.feedUrl).map((f) => f.reliability).firstOrNull ?? 0.5,
+          topicPreferred: topics.any((t) => t.enabled && t.name == a.topic),
+          clusterSize: cluster == null ? 1 : counts[ids[i]]!,
+          saved: bookmarkedIds.contains(a.id),
+        );
+        if (a.clusterId != cluster || (a.importance - score).abs() > 0.005) {
+          _db.execute('UPDATE articles SET cluster_id=?, importance=? WHERE id=?', [cluster, score, a.id]);
+        }
+      }
     } catch (_) {
-      /* Optional notification channel. */
+      // Ranking is best-effort; never break a sync.
     }
   }
 
-  String _id(String input) {
-    var hash = 0xcbf29ce484222325;
-    for (final c in utf8.encode(input)) {
-      hash = (hash ^ c) * 0x100000001b3;
-    }
-    return hash.toUnsigned(64).toRadixString(16).padLeft(16, '0');
+  /// Other stories covering the same event as [a] (same cluster).
+  List<Article> clusterFor(Article a) {
+    if (a.clusterId == null) return const [];
+    return articles.where((o) => o.clusterId == a.clusterId && o.id != a.id).toList();
   }
 
+  /// Inserts one normalised item; returns true when it was new.
+  bool _storeItem(RawItem item, Feed feed, String topicName) {
+    final uri = Uri.tryParse(item.url.trim());
+    if (uri == null || !validUrl(uri.toString())) return false;
+    final cleaned = cleanArticleUrl(uri.toString());
+    final now = DateTime.now();
+    final published = item.published ?? now;
+    final id = stableHash(storyKey(uri));
+    final title = stripHtml(item.title).trim();
+    if (title.isEmpty) return false;
+    final summary = stripHtml(item.summary);
+    final contentText = stripHtml(item.content);
+    final hash = contentHashFor(title: title, url: cleaned);
+    final source = item.source.trim().isEmpty ? feed.name : item.source.trim();
+    final result = _db.select(
+      'INSERT OR IGNORE INTO articles(id,url,title,source,published,created,topic,summary,content,author,image_url,language,content_hash,feed_url,importance,cluster_id) '
+      'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)',
+      [
+        id,
+        cleaned,
+        title,
+        source,
+        published.millisecondsSinceEpoch,
+        now.millisecondsSinceEpoch,
+        topicName,
+        summary,
+        contentText,
+        item.author,
+        item.imageUrl,
+        item.language,
+        hash,
+        feed.url,
+        computeImportance(
+          published: published,
+          now: now,
+          sourceReliability: feed.reliability,
+          topicPreferred: topics.any((t) => t.enabled && t.name == topicName),
+        ),
+      ],
+    );
+    if (result == 0) return false;
+    _indexKeys(id, title);
+    return true;
+  }
+
+  void _indexKeys(String id, String title) {
+    final words = normalizeHeadline(title).split(' ').where((w) => w.length >= 3).take(6);
+    for (final w in words) {
+      _db.execute('INSERT OR IGNORE INTO article_keys(key,article_id) VALUES(?,?)', [w, id]);
+    }
+  }
+
+  void _markFeed(Feed feed, {required bool ok, String? error}) {
+    final i = feeds.indexWhere((f) => f.url == feed.url);
+    if (i < 0) return;
+    feeds[i] = ok ? feeds[i].copyWith(lastOk: DateTime.now(), clearError: true) : feeds[i].copyWith(lastError: error);
+    _saveFeeds();
+  }
+
+  void _recordSync(DateTime at, {required int found, required int added, required int failed}) {
+    _db.execute(
+      'INSERT INTO sync_history(at,source,added,found,failed,ok) VALUES(?,?,?,?,?,?)',
+      [at.millisecondsSinceEpoch, 'all', added, found, failed, failed == 0 ? 1 : 0],
+    );
+    _db.execute('DELETE FROM sync_history WHERE id NOT IN (SELECT id FROM sync_history ORDER BY at DESC LIMIT 50)');
+    _loadHistory();
+  }
+
+  void _loadHistory() {
+    if (_database == null) return;
+    syncHistory = _db
+        .select('SELECT * FROM sync_history ORDER BY at DESC LIMIT 20')
+        .map((r) => SyncRecord(
+              at: DateTime.fromMillisecondsSinceEpoch(r['at'] as int? ?? 0),
+              source: r['source'] as String? ?? 'all',
+              added: r['added'] as int? ?? 0,
+              found: r['found'] as int? ?? 0,
+              failed: r['failed'] as int? ?? 0,
+              ok: (r['ok'] as int? ?? 0) == 1,
+            ))
+        .toList();
+  }
+
+  Future<void> _onSchedulerTick() async {
+    if (!ready || busy || _database == null) return;
+    await _prune();
+    final now = DateTime.now();
+    if (_dueSources(now).isNotEmpty) {
+      await sync();
+      return;
+    }
+    if (autoCollect) {
+      final last = DateTime.tryParse(lastSync);
+      if (syncDue(lastSync: last, now: now, intervalDays: interval, autoCollect: autoCollect)) {
+        await sync();
+      }
+    }
+  }
+
+  /// Enabled feeds whose own interval has elapsed.
+  List<Feed> _dueSources(DateTime now) {
+    final out = <Feed>[];
+    for (final f in feeds.where((f) => f.enabled)) {
+      final last = f.lastOk ?? _dateFrom(int.tryParse(_setting('feed-last:${f.url}') ?? ''));
+      if (last != null && now.difference(last) < Duration(minutes: f.intervalMinutes.clamp(15, 10080))) continue;
+      out.add(f);
+    }
+    return out;
+  }
+
+  // Cache & HTTP ----------------------------------------------------------------
+  Future<String?> _cachedGet(String url, {bool bypass = false}) async {
+    if (_database == null) return null;
+    final now = DateTime.now().millisecondsSinceEpoch, key = url;
+    final row = _db.select('SELECT body,expires FROM cache WHERE key=?', [key]).firstOrNull;
+    if (row != null && !bypass && (row['expires'] as int) > now) {
+      _db.execute('UPDATE cache SET used=? WHERE key=?', [now, key]);
+      _setSetting('cache-hit:$key', '1');
+      return row['body'] as String;
+    }
+    final parsed = Uri.tryParse(url);
+    if (parsed == null || SafeHttp.safeFeedUrl(url) == null) {
+      throw const FormatException('Feed URL must be a public HTTP(S) address');
+    }
+    final headers = {
+      'User-Agent': 'VamjokeNews/2.0 (RSS reader; respectful caching)',
+      'Accept': 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
+      'If-Modified-Since': _setting('http-date:$key') ?? '',
+      'If-None-Match': _unquote(_setting('http-etag:$key') ?? ''),
+    }..removeWhere((_, value) => value.isEmpty);
+    final response = await _http.get(parsed, headers: headers).timeout(const Duration(seconds: 18));
+    if (response.statusCode == 304 &&
+        row != null &&
+        (row['expires'] as int) > now - const Duration(days: 2).inMilliseconds) {
+      _db.execute('UPDATE cache SET expires=?,used=? WHERE key=?', [now + const Duration(hours: 8).inMilliseconds, now, key]);
+      _setSetting('cache-hit:$key', '1');
+      return row['body'] as String;
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw http.ClientException('Feed returned HTTP ${response.statusCode}');
+    }
+    if (response.headers['last-modified'] != null) _setSetting('http-date:$key', response.headers['last-modified']);
+    if (response.headers['etag'] != null) _setSetting('http-etag:$key', response.headers['etag']);
+    if (response.bodyBytes.length > 6000000) {
+      throw const FormatException('Feed exceeds the 6 MB safety limit');
+    }
+    final text = FeedParser.decodeBytes(response.bodyBytes);
+    if (!text.contains('<rss') && !text.contains('<feed') && !text.contains('<rdf:RDF')) {
+      throw const FormatException('This URL did not return RSS or Atom');
+    }
+    _db.execute('INSERT OR REPLACE INTO cache(key,body,expires,used) VALUES(?,?,?,?)',
+        [key, text, now + const Duration(hours: 8).inMilliseconds, now]);
+    _setSetting('cache-hit:$key', '0');
+    return text;
+  }
+
+  // Saved / notes ---------------------------------------------------------------
   Future<void> _prune({bool force = false}) async {
-    if (_db == null) return;
+    if (_database == null) return;
     final last = int.tryParse(_setting('pruned') ?? '0') ?? 0,
         now = DateTime.now().millisecondsSinceEpoch;
     if (!force && now - last < const Duration(hours: 3).inMilliseconds) return;
     final cutoff = now - Duration(days: retention).inMilliseconds;
-    _db!.execute('DELETE FROM articles WHERE saved=0 AND created < ?', [
-      cutoff,
-    ]);
-
+    // Saved (bookmarked) stories, notes and AI briefs are never pruned.
+    _db.execute(
+      'DELETE FROM articles WHERE saved=0 AND created < ? '
+      'AND id NOT IN (SELECT article_id FROM bookmarks) '
+      'AND id NOT IN (SELECT id FROM briefs) '
+      'AND id NOT IN (SELECT article_id FROM article_notes)',
+      [cutoff],
+    );
     _setSetting('pruned', now);
   }
 
   void toggleSaved(Article a) {
-    final exists =
-        _db!.select('SELECT saved FROM articles WHERE id=?', [
-          a.id,
-        ]).firstOrNull !=
-        null;
+    final exists = _db.select('SELECT saved FROM articles WHERE id=?', [a.id]).firstOrNull != null;
     if (!exists) {
-      _db!.execute(
+      _db.execute(
         'INSERT OR IGNORE INTO articles(id,url,title,source,published,created,topic,summary,saved) VALUES(?,?,?,?,?,?,?,?,1)',
-        [
-          a.id,
-          a.url,
-          a.title,
-          a.source,
-          a.published.millisecondsSinceEpoch,
-          a.created.millisecondsSinceEpoch,
-          a.topic,
-          a.summary,
-        ],
+        [a.id, a.url, a.title, a.source, a.published.millisecondsSinceEpoch, a.created.millisecondsSinceEpoch, a.topic, a.summary],
       );
     } else {
-      _db!.execute('UPDATE articles SET saved=1-saved WHERE id=?', [a.id]);
+      _db.execute('UPDATE articles SET saved=1-saved WHERE id=?', [a.id]);
+    }
+    final on = (_db.select('SELECT saved FROM articles WHERE id=?', [a.id]).firstOrNull?['saved'] as int? ?? 0) == 1;
+    if (on) {
+      _db.execute('INSERT OR REPLACE INTO bookmarks(article_id,created) VALUES(?,?)', [a.id, DateTime.now().millisecondsSinceEpoch]);
+      bookmarkedIds.add(a.id);
+    } else {
+      _db.execute('DELETE FROM bookmarks WHERE article_id=?', [a.id]);
+      bookmarkedIds.remove(a.id);
     }
     _readArticles();
     notifyListeners();
   }
 
   bool isSaved(Article a) => saved.any((s) => s.id == a.id);
+
   void removeArticle(Article a) {
-    _db!.execute('DELETE FROM articles WHERE id=?', [a.id]);
+    _db.execute('DELETE FROM articles WHERE id=?', [a.id]);
+    _db.execute('DELETE FROM bookmarks WHERE article_id=?', [a.id]);
+    _db.execute('DELETE FROM article_notes WHERE article_id=?', [a.id]);
+    _db.execute('DELETE FROM briefs WHERE id=?', [a.id]);
     _readArticles();
+    notifyListeners();
+  }
+
+  String noteFor(Article a) => notes[a.id] ?? '';
+
+  void setNote(Article a, String note) {
+    final text = note.trim();
+    if (text.isEmpty) {
+      _db.execute('DELETE FROM article_notes WHERE article_id=?', [a.id]);
+      notes.remove(a.id);
+    } else {
+      _db.execute('INSERT OR REPLACE INTO article_notes(article_id,note,updated) VALUES(?,?,?)',
+          [a.id, text, DateTime.now().millisecondsSinceEpoch]);
+      notes[a.id] = text;
+    }
     notifyListeners();
   }
 
@@ -1093,28 +1108,23 @@ class AppStore extends ChangeNotifier {
     final text = value.trim();
     if (text.isEmpty) return;
     aiBriefs[a.id] = text;
-    _db!.execute(
-      'INSERT OR REPLACE INTO briefs(id, text, created) VALUES(?,?,?)',
-      [a.id, text, DateTime.now().millisecondsSinceEpoch],
-    );
+    _db.execute('INSERT OR REPLACE INTO briefs(id, text, created) VALUES(?,?,?)', [a.id, text, DateTime.now().millisecondsSinceEpoch]);
     notifyListeners();
   }
 
   Future<void> clearOld({bool includingSaved = false}) async {
-    _db!.execute(
-      includingSaved
-          ? 'DELETE FROM articles'
-          : 'DELETE FROM articles WHERE saved=0',
-    );
+    if (includingSaved) {
+      _db.execute('DELETE FROM articles');
+      _db.execute('DELETE FROM bookmarks');
+    } else {
+      _db.execute('DELETE FROM articles WHERE saved=0 AND id NOT IN (SELECT article_id FROM bookmarks)');
+    }
     _readArticles();
-    status = includingSaved
-        ? 'All articles cleared.'
-        : 'Old articles cleared. Saved stories are safe.';
+    status = includingSaved ? 'All articles cleared.' : 'Old articles cleared. Saved stories are safe.';
     notifyListeners();
   }
 
-  /// Re-scans the models folder. Public so tests can observe how the app
-  /// classifies a file without going through the file picker.
+  // Models ---------------------------------------------------------------------
   Future<void> scanModelsForTesting() => _scanModels();
 
   Future<void> _scanModels() async {
@@ -1124,24 +1134,17 @@ class AppStore extends ChangeNotifier {
     await for (final file in directory.list()) {
       final lower = file.path.toLowerCase();
       if (file is! File) continue;
-      // Leave half-finished imports/downloads alone; the next run resumes them
-      // instead of presenting a truncated file as a loadable model.
       if (lower.endsWith('.importing') || lower.endsWith('.part')) continue;
       if (!lower.endsWith('.gguf')) continue;
       final length = await file.length();
-      // Tiny .gguf files are still listed (and flagged) so a truncated
-      // download is visible instead of silently missing.
       list.add(LocalModel(file.path, p.basename(file.path), length));
     }
     list.sort((a, b) => a.name.compareTo(b.name));
     models = list;
-    if (activeModel != null && !models.any((m) => m.path == activeModel))
-      activeModel = null;
+    if (activeModel != null && !models.any((m) => m.path == activeModel)) activeModel = null;
     await _refreshModelInfo();
   }
 
-  /// Parse the GGUF header of every imported model so the UI can show what a
-  /// file actually is (architecture, size, quant) and flag unusable files.
   Future<void> _refreshModelInfo() async {
     for (final model in models) {
       final info = await GgufHeader.read(model.path);
@@ -1157,15 +1160,6 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Returns a human-readable problem when [model] cannot be loaded, or null
-  /// when the file looks loadable.
-  ///
-  /// The bar for a hard failure is deliberately low: only things llama.cpp
-  /// cannot possibly recover from are reported here. Architecture and
-  /// quantization are *not* blockers — llama.cpp owns that decision and will
-  /// say so itself if it cannot run the model. An earlier version rejected
-  /// any file whose architecture was missing from a hand-written list, which
-  /// blocked valid `qwen35` and `gemma4` models outright.
   ModelProblem? _modelProblem(LocalModel model, GgufHeader? info) {
     if (model.bytes < GgufHeader.minimumBytes) {
       return const ModelProblem(
@@ -1189,10 +1183,6 @@ class AppStore extends ChangeNotifier {
   }
 
   /// A short, non-blocking note about a model that may still work.
-  ///
-  /// This is advisory only: it never prevents loading. It exists so the user
-  /// understands a model that the app cannot describe in detail (unknown
-  /// architecture, unusual quantization) instead of seeing a silent import.
   String? _modelNote(GgufHeader? info) {
     if (info == null || info.magic != 'GGUF') return null;
     final arch = info.architecture ?? '';
@@ -1200,194 +1190,89 @@ class AppStore extends ChangeNotifier {
       return 'No architecture metadata in the header; the runtime will '
           'determine the model type itself.';
     }
-    if (!supportedArchitectures.contains(arch)) {
+    if (supportedArchitectures.isNotEmpty && !supportedArchitectures.contains(arch)) {
       return 'Architecture “$arch” is not in the runtime’s known list. It may '
           'still load — the runtime has the final say.';
     }
-    final fileType = info.fileType;
-    if (fileType != null && fileType > 28) {
-      return 'Quantization type $fileType is newer than the app’s list. It may '
+    final ft = info.fileType;
+    if (ft != null && ft > 28) {
+      return 'Quantization type $ft is newer than the app’s list. It may '
           'still load — the runtime has the final say.';
     }
     return null;
   }
 
-  /// Tries to load the selected model right away so the user gets feedback
-  /// immediately instead of only when they first ask a question.
-  Future<void> loadModel() async {
-    if (generating || busy) return;
-    final path = activeModel;
-    if (path == null) {
-      status = 'Import or download a GGUF model first.';
-      notifyListeners();
-      return;
-    }
-    final model = models.where((m) => m.path == path).firstOrNull;
-    if (model?.problem != null) {
-      modelState = model!.problem!.title;
+  void chooseModel(LocalModel model) {
+    if (generating) return;
+    activeModel = model.path;
+    if (model.problem != null) {
+      modelState = model.problem!.title;
       engineSupport = model.problem!.reason;
-      status = '${model.problem!.title}. ${model.problem!.reason}';
+    } else {
+      modelState = 'Ready to load on demand';
+      engineSupport = '';
+    }
+    if (_database != null) {
+      _localProvider.updateSettings(_runtimeSettings());
+      _localProvider.header = model.info;
+      unawaited(_localProvider.switchModel());
+    }
+    notifyListeners();
+  }
+
+  Future<void> loadModel() async {
+    if (generating) return;
+    final path = _localPath;
+    if (path == null) {
+      modelState = 'No GGUF model imported yet';
+      status = 'Import a GGUF model first.';
       notifyListeners();
       return;
     }
-    busy = true;
-    status = 'Loading ${p.basename(path)}…';
+    if (activeModel == null) chooseModel(models.firstWhere((m) => m.path == path));
+    status = 'Loading GGUF…';
+    modelState = 'Loading GGUF…';
     notifyListeners();
     try {
-      await _localSession();
-      status = 'Model loaded and ready for offline chat.';
+      await _localProvider.loadOnly();
+      modelState = 'Local GGUF · ${_localProvider.modelName} · ${_localProvider.backend} · $effectiveContext ctx';
+      status = 'Model loaded.';
     } catch (e) {
-      status = _human(e);
-    } finally {
-      busy = false;
-      notifyListeners();
+      modelState = 'Could not load this GGUF';
+      status = 'Model load: ${_human(e)}';
     }
-  }
-
-  Future<void> downloadModel(String name, String url) async {
-    if (busy || generating) return;
-    final directory = Directory(p.join(_support!.path, 'models'));
-    await directory.create(recursive: true);
-    final target = p.join(directory.path, name), temp = '$target.part';
-    if (File(target).existsSync()) {
-      status = 'That model is already imported.';
-      notifyListeners();
-      return;
-    }
-    busy = true;
-    status = 'Downloading $name · starting…';
     notifyListeners();
+  }
+
+  Future<void> unloadModel() async {
+    if (generating) return;
+    await _localProvider.unload();
+    modelState = 'No model loaded';
+    status = 'Model unloaded. RAM and CPU released.';
+    notifyListeners();
+  }
+
+  Future<void> removeModel(LocalModel model) async {
+    if (activeModel == model.path) {
+      await _localProvider.unload();
+    }
     try {
-      var complete = false;
-      for (var attempt = 1; attempt <= 2 && !complete; attempt++) {
-        try {
-          await _downloadTo(url, temp, name);
-          complete = true;
-        } on _InterruptedDownload {
-          if (attempt == 2) {
-            throw const FormatException(
-              'The download kept stopping early. Check your connection and try again.',
-            );
-          }
-          status = 'Download of $name was interrupted; retrying…';
-          notifyListeners();
-        }
-      }
-      final file = File(temp);
-      final info = await GgufHeader.read(temp);
-      if (info == null || !info.isGguf) {
-        await file.delete();
-        throw const FormatException(
-          'Downloaded file is not GGUF. Nothing was installed.',
-        );
-      }
-      await file.rename(target);
-      await _scanModels();
-      activeModel = target;
-      provider = 'local';
-      _persist();
-      status =
-          'Downloaded $name (${info.summary}). Ready for offline chat; model loads on first use.';
-    } catch (e) {
-      try {
-        if (File(temp).existsSync()) await File(temp).delete();
-      } catch (_) {}
-      status = 'Download stopped: ${_human(e)}';
-    } finally {
-      busy = false;
-      notifyListeners();
-    }
+      await File(model.path).delete();
+    } catch (_) {}
+    await _scanModels();
+    status = 'Model removed from Vamjoke News.';
+    notifyListeners();
   }
 
-  /// Streams [url] into [temp]. A partially written file is kept on an
-  /// interruption so the retry can resume from the last byte.
-  Future<void> _downloadTo(String url, String temp, String name) async {
-    final existing = File(temp).existsSync() ? await File(temp).length() : 0;
-    final request = http.Request('GET', Uri.parse(url))
-      ..headers['User-Agent'] = 'VamjokeNews/1.0';
-    if (existing > 0) request.headers['Range'] = 'bytes=$existing-';
-    final response = await _http
-        .send(request)
-        .timeout(const Duration(seconds: 30));
-    final resuming = response.statusCode == 206 && existing > 0;
-    if (response.statusCode != 200 && !resuming) {
-      await response.stream.drain<void>();
-      throw http.ClientException(
-        'Download returned HTTP ${response.statusCode}',
-      );
-    }
-    if (!resuming) await File(temp).delete();
-    final total = resuming
-        ? existing + (response.contentLength ?? 0)
-        : (response.contentLength ?? 0);
-    if (total > 12 * 1024 * 1024 * 1024)
-      throw const FormatException('Download exceeds the 12 GB limit.');
-    final sink = File(temp).openWrite(mode: resuming ? FileMode.append : FileMode.write);
-    var bytes = resuming ? existing : 0, lastTick = DateTime.now();
-    try {
-      await for (final chunk in response.stream) {
-        bytes += chunk.length;
-        if (bytes > 12 * 1024 * 1024 * 1024) {
-          throw const FormatException('Download exceeded the 12 GB limit.');
-        }
-        sink.add(chunk);
-        if (DateTime.now().difference(lastTick).inMilliseconds > 350) {
-          status =
-              'Downloading $name · ${(bytes / 1048576).toStringAsFixed(1)} MB${total > 0 ? ' / ${(total / 1048576).toStringAsFixed(1)} MB' : ''}';
-          lastTick = DateTime.now();
-          notifyListeners();
-        }
-      }
-      await sink.flush();
-      await sink.close();
-      // A short body means the connection dropped mid-file. Keep the bytes
-      // and signal the caller to resume.
-      if (total > 0 && bytes < total) throw const _InterruptedDownload();
-    } catch (_) {
-      try {
-        await sink.close();
-      } catch (_) {}
-      rethrow;
-    }
-  }
-
-  /// The private folder every imported model is stored in.
-  ///
-  /// The directory is created on demand: an import must never assume a
-  /// previous scan ran. On Android the folder can be missing when the app
-  /// booted with a partial setup (SQLite/keystore error) or after the OS
-  /// cleared app storage — importing then failed with "cannot open file ...
-  /// No such file or directory", which surfaced to the user as "the GGUF file
-  /// could not be opened".
-  Future<Directory> _modelsDir() async {
-    final dir = Directory(p.join(_support!.path, 'models'));
-    await dir.create(recursive: true);
-    return dir;
-  }
-
-  /// Sanitises a picked file name into a safe file name for app storage.
-  static String _safeModelName(String name) =>
-      p.basename(name).replaceAll(RegExp(r'[^a-zA-Z0-9._ -]'), '_');
-
-  /// Imports picked GGUF file(s) into private app storage.
-  ///
-  /// Every picked file is copied (a split model is picked as a set of
-  /// shards), verified to be a GGUF container, then listed and loaded.
   Future<void> importModel() async {
     if (busy) return;
     try {
       // Accept a range of model extensions, not just `.gguf`. Some tools
-      // export with `.gguf.part`, `.gguf.tmp` or `.bin`/`.safetensors`
-      // names, and the picker filter was hiding perfectly loadable files.
+      // export with `.gguf.part`, `.gguf3` or `.ggml` names, and a strict
+      // filter would hide loadable files.
       final result = await (testFilePicker ?? FilePicker.platform).pickFiles(
         type: FileType.custom,
-        allowedExtensions: const [
-          'gguf',
-          'gguf3',
-          'gguf2',
-          'ggml',
-          'bin',
-        ],
+        allowedExtensions: const ['gguf', 'gguf3', 'gguf2', 'ggml', 'bin'],
         // Multiple selection lets the user import every shard of a split
         // GGUF in one go; llama.cpp needs the whole set to load it.
         allowMultiple: true,
@@ -1397,8 +1282,7 @@ class AppStore extends ChangeNotifier {
       if (picked.isEmpty) return;
       for (final f in picked) {
         if (f.size > 12 * 1024 * 1024 * 1024) {
-          status =
-              'Choose a GGUF under 12 GB. Tiny quantized models are recommended.';
+          status = 'Choose a GGUF under 12 GB. Tiny quantized models are recommended.';
           notifyListeners();
           return;
         }
@@ -1410,23 +1294,19 @@ class AppStore extends ChangeNotifier {
         }
       }
       busy = true;
+      status = 'Importing GGUF into private app storage…';
+      notifyListeners();
 
       // A single picked shard is only useful with its siblings: on desktop
       // the rest sit next to the file, on Android the picker only copies the
       // picked file into its cache so the user must pick every shard.
-      var files = List<PlatformFile>.of(picked);
+      final files = List<PlatformFile>.of(picked);
       if (files.length == 1 && files.first.path != null) {
         final siblings = await _splitSiblingsFor(files.first.path!);
         if (siblings.isNotEmpty) {
-          for (final s in siblings) {
-            if (p.basename(s) == p.basename(files.first.path!)) continue;
-            files.add(
-              PlatformFile(
-                name: p.basename(s),
-                path: s,
-                size: File(s).lengthSync(),
-              ),
-            );
+          for (final sibling in siblings) {
+            if (p.basename(sibling) == p.basename(files.first.path!)) continue;
+            files.add(PlatformFile(name: p.basename(sibling), path: sibling, size: File(sibling).lengthSync()));
           }
         }
       }
@@ -1435,17 +1315,16 @@ class AppStore extends ChangeNotifier {
       var done = 0;
       for (final file in files) {
         done++;
-        status =
-            files.length > 1
-                ? 'Importing GGUF $done/${files.length}: ${file.name}…'
-                : 'Importing GGUF into private app storage…';
+        status = files.length > 1
+            ? 'Importing GGUF $done/${files.length}: ${file.name}…'
+            : 'Importing GGUF into private app storage…';
         notifyListeners();
         try {
           final target = await _importPickedFile(file);
           imported.add(target);
           // The picker kept a cached copy of the picked file; it is not
           // needed once the model lives in app storage and only bloats the
-          // system cache (Android "Cache" can grow to hundreds of MB).
+          // system cache.
           await _cleanupPickerCopy(file.path);
         } on FormatException catch (e) {
           if (files.length == 1) rethrow;
@@ -1456,9 +1335,7 @@ class AppStore extends ChangeNotifier {
       }
       if (imported.isEmpty) {
         throw FormatException(
-          skipped.isEmpty
-              ? 'No GGUF file could be imported.'
-              : 'No GGUF file could be imported (${skipped.first}).',
+          skipped.isEmpty ? 'No GGUF file could be imported.' : 'No GGUF file could be imported (${skipped.first}).',
         );
       }
       await _scanModels();
@@ -1472,26 +1349,16 @@ class AppStore extends ChangeNotifier {
       }
       activeModel = target;
       final model = models.where((m) => m.path == target).firstOrNull;
+      if (model != null) _localProvider.header = model.info;
       if (model?.problem != null) {
-        status =
-            'Imported ${p.basename(target)}, but it cannot run: ${model!.problem!.title}. ${model.problem!.reason}';
+        status = 'Imported ${p.basename(target)}, but it cannot run: ${model!.problem!.title}. ${model.problem!.reason}';
         modelState = model.problem!.title;
       } else {
-        final what =
-            imported.length > 1
-                ? '${imported.length} shards'
-                : 'Model imported';
-        status =
-            '$what (${model?.info?.summary ?? p.basename(target)}). Loading it…';
+        final what = imported.length > 1 ? '${imported.length} shards' : 'Model imported';
+        status = '$what (${model?.info?.summary ?? p.basename(target)}). Ready to load.';
         modelState = 'Ready to load';
-        // loadModel() refuses to start while an import is in flight, so the
-        // import must be marked finished before loading. (It used to call
-        // loadModel() while busy was still true, so an imported model was
-        // listed but never actually loaded or used.)
-        busy = false;
-        notifyListeners();
-        await loadModel();
       }
+      _persist();
     } catch (e) {
       status = 'Import failed safely: ${_human(e)}';
     } finally {
@@ -1503,7 +1370,8 @@ class AppStore extends ChangeNotifier {
   /// Copies one picked file into the private models folder and checks that
   /// it really is a GGUF container. Returns the final path.
   Future<String> _importPickedFile(PlatformFile file) async {
-    final dir = await _modelsDir();
+    final dir = Directory(p.join(_support!.path, 'models'));
+    await dir.create(recursive: true);
     final name = _safeModelName(file.name);
     final target = p.join(dir.path, name);
     final temp = '$target.importing';
@@ -1533,8 +1401,7 @@ class AppStore extends ChangeNotifier {
               throw const FormatException('Choose a GGUF under 12 GB.');
             }
             if (copied % (16 * 1024 * 1024) < chunk) {
-              status =
-                  'Importing GGUF · ${(copied / 1048576).toStringAsFixed(0)} MB copied…';
+              status = 'Importing GGUF · ${(copied / 1048576).toStringAsFixed(0)} MB copied…';
               notifyListeners();
             }
           }
@@ -1550,14 +1417,8 @@ class AppStore extends ChangeNotifier {
       await output.flush();
       await output.close();
       output = null;
-      // Accept the file and let llama.cpp decide what it can run.
-      //
-      // The only thing rejected here is a file that is not a GGUF container
-      // at all (wrong magic) or is too small to hold weights. Architecture,
-      // quantization and metadata completeness are deliberately NOT
-      // checked: an earlier version rejected any file whose architecture
-      // was missing from a hand-written list, which blocked valid `qwen35`
-      // and `gemma4` models before the runtime ever saw them.
+      // Only reject what is not a GGUF container at all (wrong magic) or is
+      // too small to hold weights; the runtime decides what it can run.
       final info = await GgufHeader.read(temp);
       if (copied < GgufHeader.minimumBytes) {
         throw FormatException(
@@ -1566,8 +1427,6 @@ class AppStore extends ChangeNotifier {
         );
       }
       if (info == null || info.magic != 'GGUF') {
-        // Spell out what was actually found so the user can tell a
-        // truncated download from a wrong file type.
         final head = await _readHeadBytes(temp, 8);
         final seen = head.isEmpty ? 'an empty file' : '\u201c${_printable(head)}\u201d';
         throw FormatException(
@@ -1587,76 +1446,51 @@ class AppStore extends ChangeNotifier {
     }
   }
 
-  /// Removes the cached copy the file picker made of a picked file.
-  ///
-  /// The picker copies every picked file into the app cache
-  /// (`cacheDir/file_picker/<timestamp>/<name>` on Android). Keeping that
-  /// copy after the model has been imported into app storage wastes hundreds
-  /// of megabytes. Only files that live under a `file_picker` folder are
-  /// removed, so a user's own file (Windows desktop) is never touched.
+  /// Removes the cached copy the file picker made of a picked file. Only
+  /// files that live under a `file_picker` folder are removed, so a user's
+  /// own file (Windows desktop) is never touched.
   Future<void> _cleanupPickerCopy(String? pickedPath) async {
     if (pickedPath == null) return;
     try {
       final normalized = pickedPath.replaceAll('\\', '/');
-      // Android/iOS copies live in `.../file_picker/<timestamp>/<name>`.
       if (!normalized.contains('/file_picker/')) return;
       final file = File(pickedPath);
       if (await file.exists()) await file.delete();
-      // The pick sits in its own per-pick folder: remove it when empty now.
       final parent = file.parent;
-      if (p.basename(parent.path) != 'file_picker' &&
-          parent.existsSync() &&
-          parent.listSync().isEmpty) {
+      if (p.basename(parent.path) != 'file_picker' && parent.existsSync() && parent.listSync().isEmpty) {
         await parent.delete();
       }
     } catch (_) {
-      /* Cache cleanup must never fail the import. */
+      // Cache cleanup must never fail the import.
     }
   }
 
   /// Finds the sibling shards of a split GGUF next to [path].
-  ///
-  /// llama.cpp loads a split model from its prefix and discovers the shards
-  /// itself, but every shard must already be in the same folder. When the
-  /// user picks one shard we look for the rest next to it and import them
-  /// together.
   Future<List<String>> _splitSiblingsFor(String path) async {
     final prefix = splitGgufPrefix(path);
     final count = splitGgufShardCount(path);
     if (prefix == null || count == null || count < 2) return const [];
     final dir = Directory(p.dirname(path));
     if (!dir.existsSync()) return const [];
-    final wanted = <String>{};
-    for (var i = 1; i <= count; i++) {
-      wanted.add(
+    final wanted = <String>{
+      for (var i = 1; i <= count; i++)
         '$prefix-${i.toString().padLeft(5, '0')}-of-${count.toString().padLeft(5, '0')}.gguf',
-      );
-    }
+    };
     final found = <String>[];
     try {
       await for (final entity in dir.list()) {
-        if (entity is File && wanted.contains(p.basename(entity.path))) {
-          found.add(entity.path);
-        }
+        if (entity is File && wanted.contains(p.basename(entity.path))) found.add(entity.path);
       }
-    } catch (_) {
-      return const [];
-    }
-    // Only treat it as a split model when every shard is present.
-    if (found.length < count) return const [];
+    } catch (_) {}
     found.sort();
     return found;
   }
 
-  /// Reads the first [n] bytes of a file, for diagnostics.
   Future<List<int>> _readHeadBytes(String path, int n) async {
     try {
-      final f = File(path);
-      if (!await f.exists()) return const [];
-      final raf = await f.open();
+      final raf = await File(path).open();
       try {
-        final bytes = await raf.read(n);
-        return bytes;
+        return await raf.read(n);
       } finally {
         await raf.close();
       }
@@ -1665,120 +1499,69 @@ class AppStore extends ChangeNotifier {
     }
   }
 
-  /// Renders bytes as printable text so a bad header can be shown to the
-  /// user instead of a wall of numbers.
-  static String _printable(List<int> bytes) {
-    final out = StringBuffer();
-    for (final b in bytes) {
-      if (b >= 0x20 && b < 0x7f) {
-        out.writeCharCode(b);
-      } else {
-        out.write('.');
-      }
-    }
-    return out.toString();
-  }
+  static String _printable(List<int> bytes) =>
+      bytes.map((b) => b >= 32 && b < 127 ? String.fromCharCode(b) : '.').join();
 
-  Future<void> removeModel(LocalModel model) async {
-    if (generating) return;
-    if (activeModel == model.path) await _disposeLocal();
-    models.removeWhere((m) => m.path == model.path);
-    if (activeModel == model.path) {
-      activeModel = null;
-      modelState = 'No model loaded';
+  static String _safeModelName(String name) => name.replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '_');
+
+  Future<void> downloadModel(String name, String url) async {
+    final safe = SafeHttp.safeEndpoint(url);
+    if (safe == null) {
+      status = 'Enter a public HTTPS URL for the model.';
+      notifyListeners();
+      return;
     }
+    if (busy) return;
+    busy = true;
+    status = 'Downloading $name…';
+    notifyListeners();
     try {
-      await File(model.path).delete();
-    } catch (_) {
-      /* File may be managed elsewhere. */
+      final dir = Directory(p.join(_support!.path, 'models'));
+      await dir.create(recursive: true);
+      final fileName = _safeModelName(name.toLowerCase().endsWith('.gguf') ? name : '$name.gguf');
+      final target = p.join(dir.path, fileName);
+      final part = File('$target.part');
+      final existing = await part.exists() ? await part.length() : 0;
+      final req = http.Request('GET', Uri.parse(safe));
+      if (existing > 0) req.headers['Range'] = 'bytes=$existing-';
+      final resp = await _http.send(req).timeout(const Duration(seconds: 30));
+      if (resp.statusCode >= 400) throw http.ClientException('Download failed (HTTP ${resp.statusCode})');
+      final total = int.tryParse(resp.headers['content-length'] ?? '') ?? -1;
+      final resume = existing > 0 && resp.statusCode == 206;
+      final sink = part.openWrite(mode: resume ? FileMode.append : FileMode.write);
+      var received = resume ? existing : 0;
+      await for (final chunk in resp.stream) {
+        sink.add(chunk);
+        received += chunk.length;
+        status = 'Downloading $name · ${formatBytes(received)}${total > 0 ? ' / ${formatBytes(received - (resume ? existing : 0) + total)}' : ''}';
+        notifyListeners();
+      }
+      await sink.close();
+      final len = await part.length();
+      if (len < GgufHeader.minimumBytes) throw const FormatException('The downloaded file is too small.');
+      await part.rename(target);
+      await _scanModels();
+      status = '$name downloaded.';
+    } on _InterruptedDownload {
+      status = 'Download interrupted. Tap download again to resume.';
+    } catch (e) {
+      status = 'Download failed: ${_human(e)}';
+    } finally {
+      busy = false;
+      detectAccelerators();
+      notifyListeners();
     }
-    status = 'Model removed from Vamjoke News.';
-    notifyListeners();
   }
 
-  void chooseModel(LocalModel model) {
-    if (generating) return;
-    if (activeModel != model.path) {
-      // Switching models: drop the previous engine so its RAM is freed and
-      // the next question starts the new model cleanly.
-      unawaited(_disposeLocal());
-    }
-    activeModel = model.path;
-    if (model.problem != null) {
-      modelState = model.problem!.title;
-      engineSupport = model.problem!.reason;
-    } else {
-      modelState = 'Ready to load on demand';
-      engineSupport = '';
-    }
-    notifyListeners();
-  }
-
-  LlamaEngine? _engine;
-  EngineSession? _session;
-  String? _enginePath;
-  Future<EngineSession>? _loading;
-  String _engineBackend = 'CPU';
-
-  /// Last native failure reason (e.g. unsupported CPU op) to show once.
-  String? _nativeError;
-
-  // ---------------------------------------------------------------------------
-  // Engine tuning
-  // ---------------------------------------------------------------------------
-
-  /// Context window actually requested from llama.cpp. Phone budgets and very
-  /// small models are clamped so a 512-token model or a 2 GB device does not
-  /// fail to allocate the KV cache.
-  int get effectiveContext {
-    var ctx = contextSize.clamp(512, 8192);
-    final model = models.where((m) => m.path == activeModel).firstOrNull;
-    final info = model?.info;
-    final trained = info?.contextLength;
-    if (trained != null && trained > 0 && ctx > trained) ctx = trained;
-    final params = info?.blockCount != null && info?.embeddingLength != null
-        ? info!.blockCount! * info.embeddingLength! * info.embeddingLength! * 12
-        : null;
-    if (params != null && params <= 800000000) {
-      // Sub-1B models rarely need more than 4k and allocate faster with less.
-      if (ctx > 4096) ctx = 4096;
-    }
-    if (Platform.isAndroid && ctx > 2048 && (params == null || params > 2000000000)) {
-      ctx = 2048;
-    }
-    return ctx;
-  }
-
-  /// Threads used for prefill/decode. `batterySafe` caps at 2 so the phone
-  /// stays cool; otherwise the configured value is used, capped at the core
-  /// count reported by Dart.
-  int get effectiveThreads {
-    final cores = Platform.numberOfProcessors;
-    final configured = batterySafe ? min(2, threads) : threads;
-    final n = configured.clamp(1, cores < 1 ? 1 : cores);
-    return n < 1 ? 1 : n;
-  }
-
-  /// Number of layers to offload to an accelerator (Hexagon NPU / OpenCL on
-  /// Android, or a GPU when one is reported). `-1` means "all layers" — the
-  /// runtime keeps unsupported layers on CPU.
-  int get _gpuLayers {
-    if (!useAccelerator || !acceleratorAvailable) return 0;
-    if (!_probeDone) return -1;
-    return (_hexagonSeen || _openClSeen) ? -1 : 0;
-  }
+  // Accelerators ----------------------------------------------------------------
   bool _probeDone = false;
 
-  /// Probe the native runtime for accelerators without loading a model.
-  /// Runs in a short-lived isolate so the main thread never touches the
-  /// native library. Results drive [_gpuLayers] and the settings diagnostics.
   Future<void> detectAccelerators() async {
     if (!acceleratorAvailable || _probeDone) return;
     try {
       final names = await _probeBackendsOnce(_nativeLibraryPath());
       if (names != null) _applyDevices(names);
     } catch (_) {
-      // Without a usable library the probe is unavailable; treat as CPU only.
       _probeDone = true;
     }
     notifyListeners();
@@ -1789,30 +1572,20 @@ class AppStore extends ChangeNotifier {
     _hexagonSeen = lower.any((n) => n.contains('htp') || n.contains('hexagon'));
     _openClSeen = lower.any((n) => n.contains('opencl') || n.contains('gpu'));
     _probeDone = true;
+    if (names.isEmpty) {
+      engineSupport = 'Accelerators: none reported (CPU only on this build)';
+    } else {
+      engineSupport = [
+        if (_hexagonSeen) 'Hexagon NPU: available',
+        if (_openClSeen) 'OpenCL GPU: available',
+        if (!_hexagonSeen && !_openClSeen) 'Accelerators: none (CPU only on this build)',
+        'Devices: ${names.join(', ')}',
+      ].join('\n');
+    }
   }
 
-  /// True when the loaded runtime reported something other than a plain CPU
-  /// device (Hexagon HTP, OpenCL, Metal, ...).
-  bool get isUsingAccelerator =>
-      _engine != null && _engineBackend != 'CPU' && _gpuLayers != 0;
+  bool get isUsingAccelerator => _localProvider.isLoaded && _localProvider.backend != 'CPU' && useAccelerator;
 
-  Future<void> _disposeLocal() async {
-    final session = _session;
-    final engine = _engine;
-    _session = null;
-    _engine = null;
-    _enginePath = null;
-    _engineBackend = 'CPU';
-    try {
-      await session?.dispose();
-    } catch (_) {}
-    try {
-      await engine?.dispose();
-    } catch (_) {}
-  }
-
-  /// The Windows build ships llama.cpp's DLLs in a `runtime` folder next to
-  /// the executable; Android bundles them inside the app (llama_cpp_dart AAR).
   String? _nativeLibraryPath() {
     final testLib = testRuntimeLibrary;
     if (testLib != null) return testLib;
@@ -1820,502 +1593,57 @@ class AppStore extends ChangeNotifier {
     final dir = p.join(p.dirname(Platform.resolvedExecutable), 'runtime');
     final lib = p.join(dir, 'llama.dll');
     if (!File(lib).existsSync()) {
-      throw const FormatException(
-        'Native Windows runtime is missing. Reinstall Vamjoke News.',
-      );
+      throw const FormatException('Native Windows runtime is missing. Reinstall Vamjoke News.');
     }
     return lib;
   }
 
-  /// Loads the selected GGUF once. Concurrent callers share the same future,
-  /// so a double tap cannot spawn two engines.
-  Future<EngineSession> _localSession() async {
-    final existing = _session;
-    if (existing != null && _enginePath == activeModel) return existing;
-    if (_loading == null) {
-      final fut = _loadLocal();
-      _loading = fut;
-      // Observe the future so a failed load is reported by the caller only
-      // (never as an unhandled async error).
-      fut.then(
-        (_) {
-          if (identical(_loading, fut)) _loading = null;
-        },
-        onError: (Object _) {
-          if (identical(_loading, fut)) _loading = null;
-        },
-      );
-    }
-    return _loading!;
+  // Local AI getters ------------------------------------------------------------
+  bool get hasLocalModel {
+    final path = _localPath;
+    return path != null && File(path).existsSync();
   }
 
-  Future<EngineSession> _loadLocal() async {
-    final path = activeModel;
-    if (path == null || !File(path).existsSync()) {
-      throw const FormatException(
-        'Import and select a GGUF model in Settings first.',
-      );
+  bool get usesLocalAi => _preferLocal;
+
+  String? get _localPath {
+    if (activeModel != null && File(activeModel!).existsSync()) return activeModel;
+    final usable = models.where((m) => m.problem == null);
+    return usable.isEmpty ? null : usable.first.path;
+  }
+
+  bool get _preferLocal => ai.preferLocal(hasLocalModel: hasLocalModel, provider: provider);
+
+  Future<void> ensureModelReady() async {
+    if (!hasLocalModel) return;
+    if (activeModel == null) {
+      final usable = models.where((m) => m.problem == null).toList();
+      if (usable.isNotEmpty) chooseModel(usable.first);
     }
-    // Fail fast when the native runtime is missing instead of waiting for a
-    // worker isolate that will never come up (e.g. an unsupported platform).
-    if (testRuntimeLibrary == null &&
-        !Platform.isAndroid &&
-        !Platform.isWindows) {
-      throw const FormatException(
-        'On-device GGUF runs on Android and Windows builds only.',
-      );
-    }
-    final model = models.where((m) => m.path == path).firstOrNull;
-    if (model?.problem != null) {
-      throw FormatException('${model!.problem!.title}. ${model.problem!.reason}');
-    }
-    // A split GGUF must be loaded by its *prefix*, not by an individual
-    // shard: llama.cpp discovers the remaining shards and the index file
-    // itself when given `model` for `model-00001-of-00003.gguf`.
-    final loadPath = splitGgufPrefix(path) ?? path;
-    await _disposeLocal();
-    final threadsUsed = effectiveThreads;
-    final ctx = effectiveContext;
-    final layers = _gpuLayers;
-    final where = layers != 0 ? 'accelerator' : 'CPU';
-    final header = models.where((m) => m.path == path).firstOrNull?.info;
-    // q8_0 KV halves memory vs f16 but needs both head dimensions to be a
-    // multiple of the 32-value quant block. A model whose head is narrower
-    // (or odd) is rejected by llama.cpp at context creation, so skip the
-    // quantized cache up front instead of failing the load.
-    final quantizedKv = kvCacheTypeAllowed(header);
-    modelState = 'Loading GGUF with $where · $threadsUsed threads · $ctx ctx…';
-    notifyListeners();
     try {
-      final engineHandle = await LlamaEngine.spawn(
-        libraryPath: _nativeLibraryPath(),
-        modelParams: ModelParams(
-          path: loadPath,
-          gpuLayers: layers,
-          useMmap: true,
-          useMlock: false,
-        ),
-        contextParams: ContextParams(
-          nCtx: ctx,
-          nBatch: 256,
-          nUbatch: 64,
-          nSeqMax: 1,
-          nThreads: threadsUsed,
-          nThreadsBatch: threadsUsed,
-          // q8_0 KV halves memory vs f16, and generally needs FlashAttention;
-          // let the runtime choose and fall back to f16 in the retry below.
-          typeK: quantizedKv ? KvCacheType.q8_0 : KvCacheType.f16,
-          typeV: quantizedKv ? KvCacheType.q8_0 : KvCacheType.f16,
-          flashAttn: quantizedKv ? FlashAttention.auto : FlashAttention.off,
-          opOffload: layers != 0,
-        ),
-      ).timeout(const Duration(seconds: 120));
-      if (engineHandle.devices.isNotEmpty) {
-        _applyDevices(engineHandle.devices.map((d) => d.name).toList());
-      }
-      final session = await engineHandle.createSession();
-      _engine = engineHandle;
-      _session = session;
-      _enginePath = path;
-      _engineBackend = engineHandle.primaryAcceleratorName ?? 'CPU';
-      _nativeError = null;
-      modelState =
-          'Local GGUF · ${p.basename(path)} · $_engineBackend · $ctx ctx';
+      await _localProvider.loadOnly();
+      modelState = 'Local GGUF · ${_localProvider.modelName} · ${_localProvider.backend} · $effectiveContext ctx';
       notifyListeners();
-      unawaited(_probeEngineSupport(engineHandle));
-      return session;
     } catch (e) {
-      await _disposeLocal();
-      if (retryableLoadError(e)) {
-        // Retry once with the most conservative context settings: some
-        // models/backends reject quantized KV (e.g. when a head dimension is
-        // not a multiple of the quant block), flash-attention, or larger
-        // batches. `nSeqMax` is pinned to 1 here: the library default may be
-        // higher and some builds reject it.
-        try {
-          final engineHandle = await LlamaEngine.spawn(
-            libraryPath: _nativeLibraryPath(),
-            modelParams: ModelParams(
-              path: loadPath,
-              gpuLayers: 0,
-              useMmap: true,
-              useMlock: false,
-            ),
-            contextParams: ContextParams(
-              nCtx: min(ctx, 2048),
-              nBatch: 64,
-              nUbatch: 32,
-              nSeqMax: 1,
-              nThreads: threadsUsed,
-              nThreadsBatch: threadsUsed,
-              typeK: KvCacheType.f16,
-              typeV: KvCacheType.f16,
-              flashAttn: FlashAttention.off,
-              opOffload: false,
-            ),
-          ).timeout(const Duration(seconds: 120));
-          final session = await engineHandle.createSession();
-          _engine = engineHandle;
-          _session = session;
-          _enginePath = path;
-          _engineBackend = 'CPU';
-          _nativeError = null;
-          modelState = 'Local GGUF · ${p.basename(path)} · CPU (safe mode)';
-          notifyListeners();
-          return session;
-        } catch (_) {
-          // Safe-mode attempt failed too; the original error is reported.
-        }
-      }
       modelState = 'Could not load this GGUF';
-      _nativeError = _human(e);
+      status = 'Model load: ${_human(e)}';
       notifyListeners();
-      throw FormatException(
-        'This GGUF could not be loaded on this device: $_nativeError',
+    }
+  }
+
+  // Generation -------------------------------------------------------------------
+  int get effectiveContext => LlamaCppEngine.effectiveContext(
+        requested: contextSize,
+        header: models.where((m) => m.path == activeModel).firstOrNull?.info,
+        isAndroid: Platform.isAndroid,
       );
-    }
-  }
 
-  /// Whether q8_0 KV cache can be used for a model with this header.
-  ///
-  /// llama.cpp rejects a quantized K or V cache when the head dimension is
-  /// not a multiple of the quant block (32 for q8_0): "K cache type q8_0 with
-  /// block size 32 does not divide n_embd_head_k=8". Typical 7B–70B models
-  /// have 128-wide heads and are fine; tiny/experimental models with 8-wide
-  /// heads are not. When the header does not state the head dimensions we
-  /// optimistically say yes and let the runtime's own check (and the retry)
-  /// decide.
-  @visibleForTesting
-  static bool kvCacheTypeAllowed(GgufHeader? header) {
-    if (header == null) return true;
-    final k = header.headDimension, v = header.valueDimension;
-    if (k != null && k % 32 != 0) return false;
-    if (v != null && v % 32 != 0) return false;
-    return true;
-  }
+  int get effectiveThreads => _runtimeSettings().effectiveThreads;
 
-  /// Whether an error is worth one conservative retry (f16 KV cache, no
-  /// flash-attention, small batches, CPU only) rather than a hard failure.
-  ///
-  /// The library strips llama.cpp's own log line from the exception, so the
-  /// error text is usually just "llama_init_from_model returned null". A
-  /// failed context creation is therefore always worth one retry with the
-  /// conservative settings above.
-  @visibleForTesting
-  static bool retryableLoadError(Object e) {
-    final s = e.toString().toLowerCase();
-    if (s.contains('out of memory') || s.contains('failed to allocate')) {
-      return true;
-    }
-    if (s.contains('kv') || s.contains('flash') || s.contains('batch')) {
-      return true;
-    }
-    if (s.contains('cache type') || s.contains('cache')) return true;
-    if (s.contains('divide') || s.contains('block size')) return true;
-    if (s.contains('unsupported') || s.contains('not supported')) return true;
-    // Context creation returned null: the conservative f16/no-flash settings
-    // are the next thing to try.
-    if (s.contains('llama_init_from_model') ||
-        s.contains('failed to create context') ||
-        s.contains('failed to initialize')) {
-      return true;
-    }
-    return false;
-  }
+  int? get lastPromptTokens => _preferLocal ? _localProvider.lastPromptTokens : _onlineProvider?.lastPromptTokens;
 
-  /// After a successful load, query the native runtime from a short-lived
-  /// worker so the settings page can say which backends the build offers
-  /// (Hexagon NPU / OpenCL on Snapdragon, CPU on everything else). This is
-  /// informational only: the model is already running on [_engineBackend].
-  Future<void> _probeEngineSupport(LlamaEngine engine) async {
-    try {
-      final devices = engine.devices
-          .map((d) => '${d.name} (${d.type.name})')
-          .toList();
-      final info = LlamaVersion.systemInfo();
-      final hexagon = devices.any(
-        (d) => d.toLowerCase().contains('htp') || d.toLowerCase().contains('hexagon'),
-      );
-      final gpu = devices.any(
-        (d) => d.toLowerCase().contains('opencl') || d.toLowerCase().contains('gpu'),
-      );
-      final backend = engine.primaryAcceleratorName ?? 'CPU';
-      engineSupport = [
-        'Backend: $backend',
-        if (hexagon) 'Hexagon NPU: available',
-        if (gpu) 'OpenCL GPU: available',
-        if (!hexagon && !gpu) 'Accelerators: none (CPU only on this build)',
-        if (devices.isNotEmpty) 'Devices: ${devices.join(', ')}',
-        if (info.isNotEmpty) info,
-      ].join('\n');
-      notifyListeners();
-    } catch (_) {
-      /* Diagnostic only. */
-    }
-  }
-
-  Future<void> unloadModel() async {
-    if (generating) return;
-    await _disposeLocal();
-    modelState = 'No model loaded';
-    status = 'Model unloaded. RAM and CPU released.';
-    notifyListeners();
-  }
-
-  /// Unload the model after a short idle period so the CPU stays cool between
-  /// questions. The next question transparently reloads it (mmap makes this fast).
-  void _scheduleIdleUnload() {
-    _idleTimer?.cancel();
-    if (!batterySafe) return;
-    _idleTimer = Timer(const Duration(seconds: 150), () {
-      if (!generating && _preferLocal) unloadModel();
-    });
-  }
-
-  Timer? _idleTimer;
-
-  String _stripThink(String text) => text.replaceAll(
-    RegExp(r'<think>.*?</think>', dotAll: true),
-    '',
-  ).trim();
-
-  String _promptTemplate(String prompt, String family) {
-    if (family == 'qwen')
-      return '<|im_start|>system\nYou are Vamjoke, a concise, accurate local assistant.<|im_end|>\n<|im_start|>user\n$prompt<|im_end|>\n<|im_start|>assistant\n';
-    if (family == 'gemma')
-      return '<start_of_turn>user\n$prompt<end_of_turn>\n<start_of_turn>model\n';
-    if (family == 'llama')
-      return '<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nYou are Vamjoke, a concise local assistant.<|eot_token|><|start_header_id|>user<|end_header_id|>\n\n$prompt<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n';
-    if (family == 'mistral')
-      return '[INST] You are Vamjoke, a concise local assistant. $prompt [/INST]';
-    return '<|im_start|>user\n$prompt<|im_end|>\n<|im_start|>assistant\n';
-  }
-
-  String _family() {
-    final n = (activeModel ?? '').toLowerCase();
-    for (final f in const [
-      'qwen',
-      'gemma',
-      'llama',
-      'mistral',
-      'phi',
-      'deepseek',
-      'smollm',
-      'tinyllama',
-    ]) {
-      if (n.contains(f)) return f;
-    }
-    return 'qwen';
-  }
-
-  /// Builds the prompt for a single-shot local task (digest or chess move).
-  ///
-  /// Uses the model's own chat template when the runtime exposes one; if the
-  /// chat-template call fails the hand-written family template is used.
-  Future<String> _buildPrompt(
-    EngineSession session,
-    LlamaEngine engineHandle, {
-    required String system,
-    required String user,
-  }) async {
-    final messages = <ChatMessage>[
-      ChatMessage.system(system),
-      ChatMessage.user(user),
-    ];
-    var input = _promptTemplate('$system\n\n$user', _family());
-    var rendered = false;
-    if (engineHandle.modelChatTemplate != null &&
-        engineHandle.modelChatTemplate!.isNotEmpty) {
-      try {
-        input = await engineHandle.renderChat(messages, addAssistant: true);
-        rendered = true;
-      } catch (_) {
-        rendered = false;
-      }
-    }
-    if (!rendered) {
-      final family = _family();
-      final sentinel = switch (family) {
-        'gemma' => KnownChatTemplates.gemma,
-        'llama' => KnownChatTemplates.llama3,
-        'mistral' => KnownChatTemplates.mistral,
-        'phi' => KnownChatTemplates.phi3,
-        'deepseek' => KnownChatTemplates.deepseek,
-        _ => KnownChatTemplates.chatml,
-      };
-      try {
-        input = await engineHandle.renderChat(
-          messages,
-          templateOverride: sentinel,
-          addAssistant: true,
-        );
-      } catch (_) {
-        /* Keep the hand-written _promptTemplate fallback. */
-      }
-    }
-    return input;
-  }
-
-  /// Runs the local model once and returns the generated text.
-  ///
-  /// If the prompt overflows the context the session is rebuilt and the prompt
-  /// is cut roughly in half; a model that emits nothing at all is retried once
-  /// with the plain family template (some GGUFs carry a chat template that the
-  /// runtime renders into an empty prompt).
-  Future<String> _localComplete(
-    String prompt, {
-    required String purpose,
-    required int maxOut,
-    required bool stream,
-    SamplerParams? sampler,
-    bool plain = false,
-  }) async {
-    final output = StringBuffer();
-    Future<void> runOnce(String input, int limit) async {
-      final session = await _localSession();
-      final engineHandle = _engine!;
-      StreamSubscription<GenerationEvent>? sub;
-      final done = Completer<void>();
-      var written = 0, lastUi = 0;
-      void finish() {
-        if (!done.isCompleted) done.complete();
-      }
-
-      sub = session
-          .generate(
-            prompt: input,
-            addSpecial: false,
-            maxTokens: limit,
-            sampler: sampler ??
-                SamplerParams(
-                  temperature: temperature,
-                  topK: 40,
-                  topP: .92,
-                  minP: .05,
-                  repeatPenalty: 1.1,
-                  penaltyLastN: 64,
-                ),
-            shiftPolicy: engineHandle.canShift
-                ? ContextShiftPolicy.auto
-                : ContextShiftPolicy.off,
-          )
-          .listen(
-            (event) {
-              if (stopRequested) {
-                sub?.cancel();
-                finish();
-                return;
-              }
-              if (event is TokenEvent) {
-                output.write(event.text);
-                written++;
-                // Repaint the chat bubble at ~15 fps, not per token: a
-                // notifyListeners per token stalls the UI on long answers.
-                final now = DateTime.now().millisecondsSinceEpoch;
-                if (stream && now - lastUi >= 66) {
-                  lastUi = now;
-                  streamStatus = output.toString();
-                  notifyListeners();
-                }
-              } else if (event is DoneEvent) {
-                finish();
-              }
-            },
-            onError: (Object e, StackTrace st) {
-              if (!done.isCompleted) done.completeError(e, st);
-            },
-            onDone: finish,
-            cancelOnError: true,
-          );
-      await done.future;
-      await sub.cancel();
-      if (written == 0 && !stopRequested) {
-        throw const FormatException(
-          'The model produced no text. It may be too small for this task, or the prompt exceeded its context.',
-        );
-      }
-    }
-
-    var attempt = 0;
-    while (true) {
-      attempt++;
-      final session = await _localSession();
-      final engineHandle = _engine!;
-      final messages = <ChatMessage>[
-        ChatMessage.system(
-          'You are Vamjoke, a concise, accurate local assistant. Answer in the user\'s language. If you do not know, say so.',
-        ),
-        ChatMessage.user(prompt),
-      ];
-      // attempt 1: chat template as the model declares it; attempt 2: the
-      // plain family template (the model's own template may render to an
-      // empty prompt); attempt 3: bare user text.
-      String input;
-      if (plain) {
-        input = prompt;
-      } else if (attempt == 1) {
-        input = await _buildPrompt(
-          session,
-          engineHandle,
-          system: messages.first.content,
-          user: prompt,
-        );
-      } else if (attempt == 2) {
-        input = _promptTemplate(prompt, _family());
-      } else {
-        input = prompt;
-      }
-      final budget = effectiveContext;
-      // Rough guard: ~3.5 bytes per token; trim a huge prompt before the
-      // native tokenizer rejects the whole request.
-      if (input.length > budget * 3) {
-        input = input.substring(0, budget * 3);
-      }
-      try {
-        await runOnce(input, maxOut);
-      } catch (e) {
-        final msg = e.toString().toLowerCase();
-        final contextFull =
-            msg.contains('context') ||
-            msg.contains('n_ctx') ||
-            msg.contains('exceed') ||
-            msg.contains('too long') ||
-            msg.contains('no text');
-        if (stopRequested) rethrow;
-        if (contextFull && attempt < 3) {
-          // Context overflow: unload and reload with a fresh session, then
-          // retry with the prompt cut roughly in half.
-          await _disposeLocal();
-          output.clear();
-          continue;
-        }
-        if (msg.contains('no text') && attempt < 3) {
-          output.clear();
-          continue;
-        }
-        rethrow;
-      }
-      // Retry once when the model produced nothing readable (e.g. only
-      // template tokens).
-      if (_stripThink(output.toString()).trim().isEmpty && attempt < 3) {
-        output.clear();
-        continue;
-      }
-      final text = _stripThink(output.toString()).trim();
-      if (text.isEmpty) {
-        throw const FormatException(
-          'The model produced no text. It may be too small for this task, or the prompt exceeded its context.',
-        );
-      }
-      return text;
-    }
-  }
-
-  /// Makes the configured provider (local GGUF or online) answer [prompt].
-  ///
-  /// [purpose] is passed through for diagnostics; [tokenLimit], [temp] and
-  /// [stream] tune the request. The whole call is serialised: a second
-  /// request while one is generating fails fast instead of interleaving.
+  /// Runs one generation through [AiService] (single-flight, explicit provider
+  /// selection, no silent fallback).
   Future<String> _complete(
     String prompt, {
     required String purpose,
@@ -2323,117 +1651,52 @@ class AppStore extends ChangeNotifier {
     bool stream = false,
     double? temp,
     bool plain = false,
+    String? system,
+    List<ChatTurn>? turns,
   }) async {
-    if (generating)
-      throw const FormatException(
-        'Another response is still generating. Stop it first.',
-      );
-    // Priority: an uploaded local GGUF always wins. The online API is only
-    // used when no usable local model is installed (or nothing is installed
-    // and the user explicitly picked the API provider).
-    final useLocal = _preferLocal;
-    // Validate the configuration *before* entering the busy state so a missing
-    // key or model name fails instantly instead of flashing "generating".
-    if (useLocal) {
-      if (activeModel == null || !File(activeModel!).existsSync())
-        throw const FormatException(
-          'Import and select a GGUF model in Settings first.',
-        );
-    } else {
-      final endpoint = safeApiEndpoint(apiUrl);
-      if (endpoint == null)
-        throw const FormatException(
-          'Use an HTTPS OpenAI-compatible chat completions URL. Localhost HTTP is allowed.',
-        );
-      final endpointHost = Uri.parse(endpoint).host;
-      final localHost =
-          endpointHost == 'localhost' || endpointHost == '127.0.0.1';
-      if (apiKey.isEmpty && !localHost)
-        throw const FormatException(
-          'Add your online provider API key in Settings.',
-        );
-      if (apiModel.isEmpty)
-        throw const FormatException('Enter an online model name in Settings.');
+    if (generating) throw const FormatException('Another response is still generating. Stop it first.');
+    final preferred = ai.activeProvider(hasLocalModel: hasLocalModel, provider: provider);
+    if (preferred == null || !preferred.ready) {
+      throw FormatException(preferred?.unavailableReason ?? 'Import and select a GGUF model in Settings first.');
     }
     generating = true;
     stopRequested = false;
     _pending.clear();
-    streamStatus = useLocal ? 'Thinking locally…' : 'Contacting provider…';
+    streamStatus = _preferLocal ? 'Thinking locally…' : 'Contacting provider…';
     notifyListeners();
     try {
-      if (useLocal) {
-        final text = await _localComplete(
-          prompt,
-          purpose: purpose,
-          maxOut: tokenLimit ?? maxTokens,
-          stream: stream,
+      final result = await ai.generate(
+        prompt: prompt,
+        system: system,
+        turns: turns,
+        purpose: switch (purpose) {
+          'chat' => AiPurpose.chat,
+          'rag' || 'search' => AiPurpose.rag,
+          'horizon' || 'briefing' => AiPurpose.briefing,
+          'digest' || 'summary' => AiPurpose.summary,
+          'chess' => AiPurpose.chess,
+          _ => AiPurpose.chat,
+        },
+        hasLocalModel: hasLocalModel,
+        provider: provider,
+        options: GenerationOptions(
+          temperature: temp ?? temperature,
+          maxTokens: tokenLimit ?? maxTokens,
           plain: plain,
-          sampler: SamplerParams(
-            temperature: temp ?? temperature,
-            topK: 40,
-            topP: .92,
-            minP: .05,
-            repeatPenalty: 1.1,
-            penaltyLastN: 64,
-          ),
-        );
-        _scheduleIdleUnload();
-        return text;
-      }
-      final endpoint = safeApiEndpoint(apiUrl)!;
-      final req = http.Request('POST', Uri.parse(endpoint))
-        ..headers.addAll({
-          'Content-Type': 'application/json',
-          if (apiKey.isNotEmpty) 'Authorization': 'Bearer $apiKey',
-          'Accept': stream ? 'text/event-stream' : 'application/json',
-        })
-        ..body = jsonEncode({
-          'model': apiModel,
-          'messages': [
-            {
-              'role': 'system',
-              'content': 'You are Vamjoke, a concise, accurate assistant.',
-            },
-            {'role': 'user', 'content': prompt},
-          ],
-          'temperature': temp ?? temperature,
-          'max_tokens': tokenLimit ?? maxTokens,
-          'stream': stream,
-        });
-      final resp = await _http.send(req).timeout(const Duration(seconds: 120));
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        await resp.stream.drain<void>();
-        throw http.ClientException('Provider error ${resp.statusCode}');
-      }
-      if (!stream) {
-        final body = await resp.stream.bytesToString().timeout(
-          const Duration(seconds: 60),
-        );
-        final text = _extractChat(jsonDecode(body));
-        if (text.isEmpty)
-          throw const FormatException('The provider returned no text.');
-        return text;
-      }
-      final output = StringBuffer();
-      await for (final line
-          in resp.stream
-              .transform(utf8.decoder)
-              .transform(const LineSplitter())) {
-        if (stopRequested) break;
-        if (!line.startsWith('data:')) continue;
-        final chunk = line.substring(5).trim();
-        if (chunk == '[DONE]') break;
-        final data = jsonDecode(chunk) as Map<String, dynamic>;
-        final delta =
-            (data['choices'] as List?)?.firstOrNull?['delta']?['content'];
-        if (delta is String) {
-          output.write(delta);
-          _pending.write(delta);
-          streamStatus = output.toString();
+        ),
+        stream: stream,
+        onUpdate: (partial) {
+          streamStatus = partial;
           notifyListeners();
-        }
-      }
-      return output.toString().trim();
+        },
+        onStarted: (p) {
+          if (p.kind == ProviderKind.online) cloudState = 'Online request sent';
+        },
+      );
+      if (result.text.isEmpty) throw const FormatException('The provider returned no text.');
+      return result.text;
+    } catch (e) {
+      throw FormatException(_human(e));
     } finally {
       generating = false;
       streamStatus = null;
@@ -2441,65 +1704,274 @@ class AppStore extends ChangeNotifier {
       notifyListeners();
     }
   }
-  String _extractChat(dynamic d) {
-    if (d is! Map) return '';
-    final content =
-        (d['choices'] as List?)?.firstOrNull?['message']?['content'];
-    if (content is String) return content.trim();
-    if (content is List)
-      return content.whereType<Map>().map((x) => x['text'] ?? '').join().trim();
-    return '';
-  }
 
   void stopGeneration() {
     stopRequested = true;
+    _localProvider.cancel();
+    _onlineProvider?.cancel();
     notifyListeners();
   }
 
+  Future<String> _completePlain(String prompt, {int? tokenLimit, double? temp}) =>
+      _complete(prompt, purpose: 'chess', tokenLimit: tokenLimit, temp: temp, plain: true);
+
+  // Chat ----------------------------------------------------------------------------
+  void _loadConversations({bool legacy = false}) {
+    if (_database == null) return;
+    var rows = _db.select('SELECT * FROM conversations ORDER BY updated DESC').toList();
+    if (rows.isEmpty && legacy) {
+      // v1.5 had a single message list. Adopt it as the first conversation.
+      final old = _db.select('SELECT role,content FROM messages ORDER BY id DESC LIMIT 32').toList().reversed.toList();
+      final id = 'c-default';
+      final now = DateTime.now().millisecondsSinceEpoch;
+      _db.execute('INSERT OR IGNORE INTO conversations(id,title,model,created,updated,summary) VALUES(?,?,?,?,?,?)',
+          [id, 'Conversation', null, now, now, null]);
+      for (final m in old) {
+        _db.execute('INSERT INTO messages(role,content,created,conversation_id) VALUES(?,?,?,?)', [m['role'], m['content'], now, id]);
+      }
+      rows = _db.select('SELECT * FROM conversations ORDER BY updated DESC').toList();
+    }
+    conversations = rows
+        .map((r) => Conversation(
+              id: r['id'] as String,
+              title: r['title'] as String? ?? 'Conversation',
+              created: DateTime.fromMillisecondsSinceEpoch(r['created'] as int? ?? 0),
+              updated: DateTime.fromMillisecondsSinceEpoch(r['updated'] as int? ?? 0),
+              model: r['model'] as String?,
+              summary: r['summary'] as String?,
+            ))
+        .toList();
+    if (conversations.isEmpty) {
+      conversations = [_insertConversation('Conversation')];
+    }
+    if (activeConversationId == null || !conversations.any((c) => c.id == activeConversationId)) {
+      activeConversationId = conversations.first.id;
+    }
+    _loadMessages();
+  }
+
+  Conversation _insertConversation(String title) {
+    final now = DateTime.now();
+    final id = 'c-${now.microsecondsSinceEpoch.toRadixString(36)}';
+    _db.execute('INSERT INTO conversations(id,title,model,created,updated,summary) VALUES(?,?,?,?,?,?)',
+        [id, title, null, now.millisecondsSinceEpoch, now.millisecondsSinceEpoch, null]);
+    return Conversation(id: id, title: title, created: now, updated: now);
+  }
+
+  void _loadMessages() {
+    chat.clear();
+    conversationSummary = '';
+    final id = activeConversationId;
+    if (id == null || _database == null) return;
+    final rows = _db.select('SELECT role,content FROM messages WHERE conversation_id=? ORDER BY id ASC', [id]).toList();
+    chat.addAll(rows.map((r) => {'role': r['role'] as String, 'content': r['content'] as String}));
+    final c = conversations.where((c) => c.id == id).firstOrNull;
+    conversationSummary = c?.summary ?? '';
+  }
+
+  void _persistMessage(String role, String content, {String? model, String? providerId}) {
+    final id = activeConversationId;
+    if (id == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _db.execute(
+      'INSERT INTO messages(role,content,created,conversation_id,model,provider) VALUES(?,?,?,?,?,?)',
+      [role, content, now, id, model, providerId],
+    );
+    _db.execute('UPDATE conversations SET updated=? WHERE id=?', [now, id]);
+  }
+
+  Future<void> newChat() async {
+    if (generating) return;
+    final c = _insertConversation('New conversation');
+    conversations.insert(0, c);
+    activeConversationId = c.id;
+    _loadMessages();
+    status = 'Started a fresh private conversation.';
+    notifyListeners();
+  }
+
+  void selectConversation(String id) {
+    if (generating || id == activeConversationId) return;
+    activeConversationId = id;
+    _loadMessages();
+    notifyListeners();
+  }
+
+  void renameConversation(String id, String title) {
+    final t = truncateText(title.trim(), 80);
+    if (t.isEmpty) return;
+    _db.execute('UPDATE conversations SET title=? WHERE id=?', [t, id]);
+    conversations = conversations
+        .map((c) => c.id == id
+            ? Conversation(id: c.id, title: t, created: c.created, updated: c.updated, model: c.model, summary: c.summary)
+            : c)
+        .toList();
+    notifyListeners();
+  }
+
+  void deleteConversation(String id) {
+    if (generating) return;
+    _db.execute('DELETE FROM messages WHERE conversation_id=?', [id]);
+    _db.execute('DELETE FROM conversation_summaries WHERE conversation_id=?', [id]);
+    _db.execute('DELETE FROM conversations WHERE id=?', [id]);
+    conversations.removeWhere((c) => c.id == id);
+    if (conversations.isEmpty) conversations = [_insertConversation('Conversation')];
+    if (activeConversationId == id) activeConversationId = conversations.first.id;
+    _loadMessages();
+    notifyListeners();
+  }
+
+  /// Answered a chat message: builds bounded context (RAG evidence when the
+  /// question matches stored news, otherwise plain chat with recent turns and
+  /// a running summary), then generates. The full transcript is never sent.
   Future<void> sendChat(String input) async {
     final text = input.trim();
     if (text.isEmpty || generating) return;
     chat.add({'role': 'user', 'content': text});
-    _db!.execute('INSERT INTO messages(role,content,created) VALUES(?,?,?)', [
-      'user',
-      text,
-      DateTime.now().millisecondsSinceEpoch,
-    ]);
+    _persistMessage('user', text);
+    _touchConversation(text);
     notifyListeners();
+    var evidence = <Article>[];
+    var mode = 'chat';
     try {
-      // Only the newest message is sent. Older turns are dropped on purpose:
-      // a 0.5B–3B model loses track of the question when the transcript is
-      // pasted into the prompt, and a long transcript also overflows the
-      // little context these phones can afford.
-      final prompt =
-          '$text\n\n(Reply briefly and directly. If you do not know, say so.)';
-      final answer = await _complete(prompt, purpose: 'chat', stream: true);
+      final hits = rag.search(text, limit: 5);
+      evidence = hits.where((h) => rag.relevance(text, h.article) >= 0.25).map((h) => h.article).toList();
+      if (evidence.isNotEmpty) mode = 'rag';
+      final history = chat.length > 1 ? chat.sublist(0, chat.length - 1) : const <Map<String, String>>[];
+      final budget = ContextBudget(contextTokens: effectiveContext, reserveForOutput: maxTokens, maxEvidenceChars: 2400);
+      final evidenceText = evidence.isEmpty ? '' : rag.buildContext(evidence);
+      final built = ContextManager.build(
+        history: history,
+        budget: budget,
+        userMessage: text,
+        mode: mode,
+        summary: conversationSummary,
+        evidence: evidenceText,
+        now: DateTime.now().toIso8601String().substring(0, 10),
+      );
+      final system = built.messages.first['content'] ?? '';
+      final turns = built.messages.length > 1
+          ? built.messages.sublist(1, built.messages.length - 1).map((m) => ChatTurn(role: m['role'] ?? 'user', content: m['content'] ?? '')).toList()
+          : const <ChatTurn>[];
+      final prompt = mode == 'rag' ? '$text\n\n$evidenceText' : text;
+      // Streaming: only providers that speak SSE incrementally. The local
+      // GGUF provider streams through LlamaRunner; an online provider is
+      // streamed only when it is the active one, and the request is a single
+      // non-streaming round trip otherwise.
+      final stream = _preferLocal || _onlineProvider != null;
+      final answer = await _complete(
+        prompt,
+        purpose: mode,
+        stream: stream,
+        system: system,
+        turns: turns,
+      );
       if (answer.isNotEmpty) {
-        chat.add({'role': 'assistant', 'content': answer});
-        _db!.execute(
-          'INSERT INTO messages(role,content,created) VALUES(?,?,?)',
-          ['assistant', answer, DateTime.now().millisecondsSinceEpoch],
-        );
+        final decorated = evidence.isEmpty ? answer : _appendSources(answer, evidence);
+        chat.add({'role': 'assistant', 'content': decorated});
+        _persistMessage('assistant', decorated,
+            model: ai.activeProvider(hasLocalModel: hasLocalModel, provider: provider)?.modelName,
+            providerId: _preferLocal ? 'local' : 'openai');
+        _touchConversation(text);
       }
     } catch (e) {
-      chat.add({
-        'role': 'assistant',
-        'content': 'I could not answer: ${_human(e)}',
-      });
+      chat.add({'role': 'assistant', 'content': 'I could not answer: ${_human(e)}'});
     } finally {
-      // `_complete` toggles this on entry and clears it in its own finally;
-      // mirror it here so an early throw (e.g. a missing API key) can never
-      // leave the chat stuck in "generating" forever.
       generating = false;
       streamStatus = null;
     }
     notifyListeners();
   }
 
-  /// The AI "daily horizon": one short briefing across the current top
-  /// stories, written by the configured model. Stored so it survives restarts.
+  void _touchConversation(String firstText) {
+    final id = activeConversationId;
+    if (id == null) return;
+    final now = DateTime.now();
+    final c = conversations.where((c) => c.id == id).firstOrNull;
+    final title = (c == null || c.title == 'New conversation' || c.title == 'Conversation')
+        ? truncateText(firstText, 48)
+        : c.title;
+    _db.execute('UPDATE conversations SET title=?, updated=?, model=? WHERE id=?',
+        [title, now.millisecondsSinceEpoch, _localProvider.isLoaded ? _localProvider.modelName : apiModel, id]);
+    conversations = conversations
+        .map((x) => x.id == id ? Conversation(id: x.id, title: title, created: x.created, updated: now, model: x.model, summary: x.summary) : x)
+        .toList()
+      ..sort((a, b) => b.updated.compareTo(a.updated));
+  }
+
+  /// Drops the last assistant reply and asks the model again for the last
+  /// user message.
+  Future<void> regenerateLast() async {
+    if (generating || chat.isEmpty) return;
+    var lastUser = '';
+    for (var i = chat.length - 1; i >= 0; i--) {
+      if (chat[i]['role'] == 'assistant') {
+        chat.removeAt(i);
+        _db.execute(
+          "DELETE FROM messages WHERE id = (SELECT id FROM messages WHERE conversation_id=? AND role='assistant' ORDER BY id DESC LIMIT 1)",
+          [activeConversationId],
+        );
+        break;
+      }
+    }
+    for (var i = chat.length - 1; i >= 0; i--) {
+      if (chat[i]['role'] == 'user') {
+        lastUser = chat[i]['content'] ?? '';
+        chat.removeAt(i);
+        _db.execute(
+          'DELETE FROM messages WHERE id = (SELECT id FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 1)',
+          [activeConversationId],
+        );
+        break;
+      }
+    }
+    if (lastUser.isEmpty) return;
+    notifyListeners();
+    await sendChat(lastUser);
+  }
+
+  String _appendSources(String answer, List<Article> evidence) {
+    if (RegExp(r'\[\d+\]').hasMatch(answer)) return answer;
+    final links = StringBuffer();
+    for (var i = 0; i < evidence.length && i < 4; i++) {
+      links.writeln('[${i + 1}] ${evidence[i].source} — ${evidence[i].title}');
+    }
+    return '$answer\n\nSources:\n$links'.trim();
+  }
+
+  /// Summarises older turns into the running conversation summary. Uses the
+  /// model when configured; otherwise a deterministic extractive summary.
+  Future<void> compactConversation() async {
+    final id = activeConversationId;
+    if (id == null || chat.length < 8) return;
+    final older = chat.sublist(0, chat.length - 4);
+    var summary = ContextManager.mergeSummary('', older);
+    if (aiConfigured) {
+      try {
+        final text = older.map((m) => '${m['role'] == 'user' ? 'User' : 'Assistant'}: ${m['content']}').join('\n');
+        summary = await _complete(
+          'Summarise this conversation in at most 4 short bullet points, keeping names, decisions and open questions.\n\n$text',
+          purpose: 'summary',
+          tokenLimit: 160,
+        );
+      } catch (_) {
+        // Keep the extractive summary.
+      }
+    }
+    conversationSummary = summary;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _db.execute('INSERT INTO conversation_summaries(conversation_id,summary,covers_until,created) VALUES(?,?,?,?)', [id, summary, now, now]);
+    _db.execute('UPDATE conversations SET summary=? WHERE id=?', [summary, id]);
+    conversations = conversations
+        .map((c) => c.id == id ? Conversation(id: c.id, title: c.title, created: c.created, updated: c.updated, model: c.model, summary: summary) : c)
+        .toList();
+    notifyListeners();
+  }
+
+  // Horizon & briefings ------------------------------------------------------------
   String horizonBrief = '';
   String horizonBriefAt = '';
+
   Future<void> summarizeHorizon() async {
     if (generating) return;
     if (articles.isEmpty) {
@@ -2507,17 +1979,14 @@ class AppStore extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    final source = articles.take(8).map((a) => '- ${a.title} (${a.source})').join('\n');
     try {
-      final top = articles
-          .take(8)
-          .map((a) => '- ${a.title} (${a.source})')
-          .join('\n');
       final answer = await _complete(
         'You are the editor of a personal news digest called Horizon. '
         'Write one short briefing of 4–6 sentences for the reader, in their '
         'language, based only on these headlines. Group related stories, '
         'say what matters and why, and do not invent facts or links.\n\n'
-        'Headlines:\n$top',
+        'Headlines:\n$source',
         purpose: 'horizon',
         tokenLimit: 220,
         temp: .2,
@@ -2527,6 +1996,7 @@ class AppStore extends ChangeNotifier {
         horizonBriefAt = DateTime.now().toIso8601String();
         _setSetting('horizonBrief', horizonBrief);
         _setSetting('horizonBriefAt', horizonBriefAt);
+        _saveBriefing(answer, mode: 'model');
         status = 'Horizon brief is ready.';
       }
     } catch (e) {
@@ -2535,11 +2005,108 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _loadBriefings() {
+    if (_database == null) return;
+    briefings = _db
+        .select('SELECT * FROM briefings ORDER BY generated_at DESC LIMIT 30')
+        .map((r) => Briefing(
+              id: r['id'] as String,
+              text: r['text'] as String? ?? '',
+              generatedAt: DateTime.fromMillisecondsSinceEpoch(r['generated_at'] as int? ?? 0),
+              mode: r['mode'] as String? ?? 'model',
+              model: r['model'] as String? ?? '',
+              category: r['category'] as String? ?? '',
+            ))
+        .toList();
+  }
+
+  Briefing _saveBriefing(String text, {required String mode, String category = ''}) {
+    final b = Briefing(
+      id: 'b-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}',
+      text: text,
+      generatedAt: DateTime.now(),
+      mode: mode,
+      model: mode == 'model' ? (ai.activeProvider(hasLocalModel: hasLocalModel, provider: provider)?.modelName ?? '') : '',
+      category: category,
+    );
+    _db.execute('INSERT OR REPLACE INTO briefings(id,text,generated_at,model,mode,category) VALUES(?,?,?,?,?,?)',
+        [b.id, b.text, b.generatedAt.millisecondsSinceEpoch, b.model, b.mode, b.category]);
+    briefings.insert(0, b);
+    return b;
+  }
+
+  /// Deterministic, link-preserving briefing used when no AI engine is
+  /// configured (or on request). Never calls the network.
+  String buildLocalBriefing({String category = ''}) {
+    final pool = category.isEmpty
+        ? articles
+        : articles.where((a) => a.topic == category || a.topic.toLowerCase() == category.toLowerCase()).toList();
+    final top = pool.take(6).toList();
+    if (top.isEmpty) return 'No stories yet${category.isEmpty ? '' : ' in $category'}. Sync your sources to get a briefing.';
+    final b = StringBuffer('Your briefing · ${DateTime.now().toIso8601String().substring(0, 10)}\n\n');
+    final byTopic = <String, List<Article>>{};
+    for (final a in top) {
+      byTopic.putIfAbsent(a.topic, () => []).add(a);
+    }
+    for (final entry in byTopic.entries) {
+      b.writeln('${entry.key}:');
+      for (final a in entry.value) {
+        b.writeln('• ${a.title} — ${a.source} (${timeAgo(a.published)}) · ${a.url}');
+      }
+      b.writeln();
+    }
+    return b.toString().trim();
+  }
+
+  /// Generates a briefing for [category] with the model when available, else
+  /// saves the deterministic local briefing.
+  Future<void> generateBriefing({String category = ''}) async {
+    if (generating) return;
+    final pool = category.isEmpty ? articles : articles.where((a) => a.topic == category).toList();
+    if (pool.isEmpty) {
+      status = 'No stories to brief yet.';
+      notifyListeners();
+      return;
+    }
+    final local = buildLocalBriefing(category: category);
+    if (!aiConfigured) {
+      _saveBriefing(local, mode: 'local', category: category);
+      status = 'Saved a link-based briefing (no AI model configured).';
+      notifyListeners();
+      return;
+    }
+    try {
+      final top = pool.take(10).map((a) => '- ${a.title} (${a.source})').join('\n');
+      final answer = await _complete(
+        'You are the editor of a personal news briefing. Write 4–6 concise sentences for the reader in their language using ONLY these headlines. '
+        'Group related stories, explain what matters and why, do not invent facts or links, and do not repeat this instruction.\n\n'
+        '${category.isEmpty ? '' : 'Category: $category\n'}Headlines:\n$top',
+        purpose: 'briefing',
+        tokenLimit: 260,
+        temp: .25,
+      );
+      if (answer.isNotEmpty) {
+        _saveBriefing(answer, mode: 'model', category: category);
+        status = 'Briefing saved.';
+      }
+    } catch (e) {
+      _saveBriefing(local, mode: 'local', category: category);
+      status = 'AI briefing unavailable (${_human(e)}). Saved a link-based briefing instead.';
+    }
+    notifyListeners();
+  }
+
+  void deleteBriefing(String id) {
+    _db.execute('DELETE FROM briefings WHERE id=?', [id]);
+    briefings.removeWhere((b) => b.id == id);
+    notifyListeners();
+  }
+
   Future<void> summarize(Article a) async {
     if (generating) return;
     try {
       final answer = await _complete(
-        'Summarize this story in at most three plain sentences. Do not add facts that are not in the excerpt. Title: ${a.title}\nSource: ${a.source}\nExcerpt: ${a.summary.take(4000)}',
+        'Summarize this story in at most three plain sentences. Do not add facts that are not in the excerpt. Title: ${a.title}\nSource: ${a.source}\nExcerpt: ${a.body.take(4000)}',
         purpose: 'digest',
         tokenLimit: 150,
         temp: .15,
@@ -2554,140 +2121,263 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> newChat() async {
-    if (generating) return;
-    chat.clear();
-    _db!.execute('DELETE FROM messages');
-    status = 'Started a fresh private conversation.';
+  // Search ---------------------------------------------------------------------------
+  /// Test seam for a fake custom search endpoint.
+  String? testSearchEndpoint;
+
+  WebSearchProvider? _searchProvider() {
+    switch (searchProvider) {
+      case 'brave':
+        if (searchApiKey.trim().isEmpty) return null;
+        return BraveSearchProvider(_http, searchApiKey.trim());
+      case 'tavily':
+        if (searchApiKey.trim().isEmpty) return null;
+        return TavilySearchProvider(_http, searchApiKey.trim());
+      case 'custom':
+        final endpoint = testSearchEndpoint ?? searchEndpoint;
+        if (SafeHttp.safeEndpoint(endpoint) == null) return null;
+        return CustomSearchProvider(_http, endpoint, key: searchApiKey.trim());
+      default:
+        return null;
+    }
+  }
+
+  void configureSearch({String? provider, String? key, String? endpoint}) {
+    if (provider != null) searchProvider = provider;
+    if (key != null) {
+      searchApiKey = key.trim();
+      unawaited(secrets.write('search', searchApiKey));
+    }
+    if (endpoint != null) searchEndpoint = endpoint.trim();
+    _setSetting('searchProvider', searchProvider);
+    _setSetting('searchEndpoint', searchEndpoint);
+    if (_database != null) _db.execute('DELETE FROM settings WHERE k=?', ['searchApiKey']);
     notifyListeners();
   }
 
-  /// Whether an uploaded GGUF model is available (first priority for every
-  /// AI feature: chat, horizon brief, chess).
-  bool get hasLocalModel {
-    final path = _localPath;
-    return path != null && File(path).existsSync();
-  }
-
-  /// Whether AI features currently run on the uploaded GGUF (true) or fall
-  /// back to the online API (false).
-  bool get usesLocalAi => _preferLocal;
-
-  /// The GGUF path to use: the selected model if usable, otherwise the first
-  /// usable one that is installed.
-  String? get _localPath {
-    if (activeModel != null && File(activeModel!).existsSync()) return activeModel;
-    final usable = models.where((m) => m.problem == null);
-    return usable.isEmpty ? null : usable.first.path;
-  }
-
-  /// Local GGUF wins whenever one is uploaded; otherwise the online provider
-  /// (when configured).
-  bool get _preferLocal => hasLocalModel || provider == 'local';
-
-  /// Whether a chatbot is configured (local GGUF, or online API as fallback).
-  bool get aiConfigured => _preferLocal
-      ? hasLocalModel
-      : apiKey.isNotEmpty && apiUrl.isNotEmpty && apiModel.isNotEmpty;
-
-  /// Makes sure a usable local model is selected and loaded, loading the
-  /// first usable one if none was chosen yet. Returns when the model is
-  /// loaded (or failed to load; the caller's next step reports the error).
-  /// Only when no GGUF is installed may the online API be used instead.
-  Future<void> ensureModelReady() async {
-    if (!hasLocalModel) return;
-    if (activeModel == null) {
-      final usable = models.where((m) => m.problem == null).toList();
-      if (usable.isEmpty) return;
-      chooseModel(usable.first);
+  /// Searches local news first; when a live provider is explicitly configured
+  /// and [live] is true it is queried too and its snippets are marked as web
+  /// results.
+  Future<SearchOutcome> searchNews(String query, {bool live = false}) async {
+    final q = query.trim();
+    if (q.isEmpty) return const SearchOutcome(kind: 'none', query: '', status: 'Type something to search.');
+    final local = rag.search(q, limit: 12).map((h) => h.article).toList();
+    _db.execute('INSERT INTO search_history(query,at,kind) VALUES(?,?,?)', [q, DateTime.now().millisecondsSinceEpoch, live ? 'web' : 'local']);
+    _db.execute('DELETE FROM search_history WHERE id NOT IN (SELECT id FROM search_history ORDER BY at DESC LIMIT 30)');
+    if (live && _searchProvider() != null) {
+      searching = true;
+      searchStatus = 'Searching the web…';
+      notifyListeners();
+      try {
+        final results = await _searchProvider()!.search(q, limit: 6);
+        webResults = results;
+        final out = SearchOutcome(
+          kind: 'web',
+          query: q,
+          local: local,
+          web: results,
+          status: results.isEmpty ? 'The web search returned no results.' : '${results.length} web results · ${local.length} local stories.',
+        );
+        searchHistory.insert(0, out);
+        return out;
+      } catch (e) {
+        final out = SearchOutcome(kind: 'local', query: q, local: local, status: 'Web search failed: ${_human(e)}. Showing local news.');
+        searchHistory.insert(0, out);
+        return out;
+      } finally {
+        searching = false;
+        searchStatus = '';
+        notifyListeners();
+      }
     }
-    try {
-      await _localSession();
-    } catch (_) {
-      /* loadModel/_complete reports the failure to the user */
-    }
+    webResults = [];
+    final out = SearchOutcome(kind: 'local', query: q, local: local, status: '${local.length} local stories.');
+    searchHistory.insert(0, out);
+    return out;
   }
 
-  /// Last chess move source: 'model' when the GGUF/online model picked it,
-  /// 'engine' when the built-in minimax had to step in.
+  // Onboarding ---------------------------------------------------------------------
+  void completeOnboarding() {
+    _setSetting('onboardingDone', 'true');
+    showOnboarding = false;
+    notifyListeners();
+  }
+
+  // Diagnostics ---------------------------------------------------------------------
+  String exportDiagnostics() {
+    final info = _database?.info();
+    final b = StringBuffer();
+    b.writeln('Vamjoke News diagnostics');
+    b.writeln('Generated: ${DateTime.now().toIso8601String()}');
+    b.writeln('Build: local V2 working tree (version not bumped; not published)');
+    b.writeln('Platform: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}');
+    b.writeln('Dart: ${Platform.version.split(' ').first}  CPUs: ${Platform.numberOfProcessors}');
+    b.writeln();
+    b.writeln('[Database]');
+    b.writeln('Path: ${info?.path ?? 'n/a'}');
+    b.writeln('SQLite: ${info?.sqliteVersion ?? 'n/a'}  schema v${info?.userVersion ?? 0}  FTS5: ${info?.fts5 ?? false}');
+    b.writeln('Status: ${info?.status ?? 'n/a'}${info?.recoveredFromBackup == true ? ' (recovered from backup)' : ''}');
+    b.writeln('Articles: ${articles.length}  saved: ${saved.length}  conversations: ${conversations.length}  briefings: ${briefings.length}');
+    b.writeln();
+    b.writeln('[AI]');
+    b.writeln('Local model: ${_localProvider.modelName.isEmpty ? 'none' : _localProvider.modelName}');
+    b.writeln('Loaded: ${_localProvider.isLoaded}  backend: ${_localProvider.backend}');
+    b.writeln('Provider preference: $provider  effective: ${_preferLocal ? 'local' : 'online'}');
+    b.writeln('Online configured: $onlineConfigured  key: ${SecretStore.mask(apiKey)}  model: ${apiModel.isEmpty ? 'n/a' : apiModel}');
+    b.writeln('Context: $contextSize (effective $effectiveContext)  threads: $effectiveThreads  accel: $useAccelerator');
+    b.writeln(engineSupport.isEmpty ? 'Engine: not probed' : engineSupport);
+    b.writeln();
+    b.writeln('[Search]');
+    b.writeln('Live search: $searchProvider  key: ${SecretStore.mask(searchApiKey)}  endpoint: ${searchEndpoint.isEmpty ? 'n/a' : searchEndpoint}');
+    b.writeln();
+    b.writeln('[Sync]');
+    b.writeln('Last sync: $lastSync  auto: $autoCollect every $interval d  wifiOnly: $wifiOnly  batterySafe: $batterySafe');
+    b.writeln('Feeds: ${feeds.where((f) => f.enabled).length}/${feeds.length} enabled  topics: ${topics.where((t) => t.enabled).length}/${topics.length} enabled');
+    for (final f in feeds) {
+      b.writeln(' - ${f.name}: ${f.kind}${f.lastOk != null ? ' last ok ${f.lastOk!.toIso8601String()}' : ''}${f.lastError != null ? ' last error ${f.lastError}' : ''}');
+    }
+    b.writeln();
+    b.writeln('[Chess]');
+    b.writeln('Pawn: ${pawnAvailable ? 'loaded (${p.basename(pawnWeightsPath!)})' : (pawnWeightsPath == null ? 'not installed (built-in minimax / LLM only)' : 'weights present but not loaded yet')}');
+    b.writeln('Last engine: $chessEngineName  source: $chessSource');
+    b.writeln();
+    b.writeln('[Network]');
+    b.writeln('Cloud: $cloudState');
+    diagnosticsReport = b.toString();
+    return diagnosticsReport;
+  }
+
+  // Chess ------------------------------------------------------------------------------
   String chessSource = 'engine';
   String chessLastMove = '';
   String chessModelReply = '';
+  String chessEngineName = 'Built-in minimax';
+
+  PawnModel? _pawn;
+  String? _pawnTried; // path we already attempted to load (avoid retrying a broken file)
+
+  /// Pawn weights placed in the app's data folder (`<support>/models/pawn*.safetensors`)
+  /// are picked up automatically; no native runtime is needed for this engine.
+  String? get pawnWeightsPath {
+    final dir = Directory(p.join(_support!.path, 'models'));
+    if (!dir.existsSync()) return null;
+    final files = dir.listSync().whereType<File>().where((f) => p.basename(f.path).toLowerCase().startsWith('pawn') && f.path.toLowerCase().endsWith('.safetensors')).toList()..sort((a, b) => a.path.compareTo(b.path));
+    return files.isEmpty ? null : files.first.path;
+  }
+
+  /// True only when the Pawn network is actually loaded and usable.
+  bool get pawnAvailable => _pawn != null;
+
+  /// Loads Pawn lazily from the models folder. Returns null when no weights
+  /// are present or the file cannot be parsed — the caller then falls back to
+  /// the built-in minimax, and [chessEngineName] never claims Pawn.
+  PawnModel? ensurePawn() {
+    if (_pawn != null) return _pawn;
+    final path = pawnWeightsPath;
+    if (path == null || _pawnTried == path) return null;
+    _pawnTried = path;
+    try {
+      _pawn = PawnModel.load(path);
+    } catch (e) {
+      _pawn = null;
+      status = 'Pawn weights could not be loaded: ${_human(e)}';
+    }
+    return _pawn;
+  }
+
+  /// Move chosen by Pawn (searchless network), or null when unavailable / illegal.
+  String? _pawnMove() {
+    final model = ensurePawn();
+    if (model == null) return null;
+    try {
+      final ev = model.bestMove(game);
+      final slot = legalSlots(game, encodeBoard(game).flip).firstWhere((s) => s.index == ev.bestIndex, orElse: () => const PawnSlot(-1, ''));
+      if (slot.index < 0) return null;
+      return slot.uci;
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<void> chessMove(String uci, {bool model = false}) async {
     if (game.over) return;
     if (!game.playText(uci)) return;
-    chessReply = model
-        ? 'Choosing a reply with the model…'
-        : 'Your move. White plays first.';
+    chessReply = model ? 'Choosing a reply with the model…' : 'Your move. White plays first.';
     notifyListeners();
-    if (!game.over) await _aiChess();
+    if (!game.over) await _aiChess(useModel: model);
   }
 
-  /// Asks the configured model for a move. The built-in engine is only a
-  /// fallback when the model cannot answer or suggests an illegal move.
-  Future<void> _aiChess() async {
+  /// Plays Black's reply. Priority:
+  ///  1. the configured LLM (local GGUF or online) when [useModel] is true —
+  ///     or whenever no local neural engine is installed;
+  ///  2. Pawn (local, searchless) when its weights are present;
+  ///  3. the built-in minimax as the final, always-legal fallback.
+  Future<void> _aiChess({bool useModel = false}) async {
     final legal = game.legalMoves();
     if (legal.isEmpty) return;
-    final fallback = game.bestMove(depth: 2) ?? legal.first.uci;
-    var chosen = fallback;
-    var usedModel = false;
-    if (aiConfigured) {
-      final options =
-          legal.take(24).map((m) => '${m.uci} (${m.san})').join(', ');
-      final prompt =
-          'You are playing a chess game as Black. Position (FEN): ${game.fen}\n'
+    String? chosen;
+    var source = 'engine';
+    var engine = 'Built-in minimax';
+
+    Future<bool> tryModel() async {
+      if (!aiConfigured) return false;
+      final options = legal.take(24).map((m) => '${m.uci} (${m.san})').join(', ');
+      final prompt = 'You are playing a chess game as Black. Position (FEN): ${game.fen}\n'
           'Choose exactly one move from this legal list: $options\n'
           'Answer with only the move in UCI notation (for example e7e5).';
       try {
-        // The model only has to pick one of the listed legal moves; the reply
-        // is matched back to the list and an illegal suggestion is ignored.
-        // We read the reply as plain text (no chat template): the tiny chat
-        // models on phones otherwise answer with an empty or templated reply.
-        final reply = await _completePlain(
-          prompt,
-          tokenLimit: 16,
-          temp: 0,
-        );
+        final reply = await _completePlain(prompt, tokenLimit: 16, temp: 0);
         chessModelReply = reply;
         final picked = game.chooseFromModel(reply);
         if (picked != null) {
           chosen = picked;
-          usedModel = true;
+          source = 'model';
+          engine = 'Model';
+          return true;
         }
-      } catch (_) {
-        usedModel = false;
+      } catch (_) {}
+      return false;
+    }
+
+    void tryPawn() {
+      final move = _pawnMove();
+      if (move != null) {
+        chosen = move;
+        source = 'pawn';
+        engine = 'Pawn';
       }
     }
-    if (!game.playText(chosen)) {
-      chosen = fallback;
-      usedModel = false;
-      if (!game.playText(chosen)) return;
+
+    if (useModel) {
+      if (!await tryModel()) tryPawn();
+    } else {
+      tryPawn();
+      if (chosen == null) await tryModel();
     }
-    chessSource = usedModel ? 'model' : 'engine';
-    chessLastMove = chosen;
+    if (chosen == null) {
+      chosen = game.bestMove(depth: 2) ?? legal.first.uci;
+      source = 'engine';
+      engine = 'Built-in minimax';
+    }
+    var finalMove = chosen!;
+    if (!game.playText(finalMove)) {
+      finalMove = legal.first.uci;
+      source = 'engine';
+      engine = 'Built-in minimax';
+      if (!game.playText(finalMove)) return;
+    }
+    chessSource = source;
+    chessEngineName = engine;
+    chessLastMove = finalMove;
     chessReply = game.over
         ? game.outcome
-        : usedModel
-        ? 'Model played ${game.history.last}. Your move.'
-        : 'Engine played ${game.history.last}. Your move.';
+        : source == 'model'
+            ? 'Model played ${game.history.last}. Your move.'
+            : source == 'pawn'
+                ? 'Pawn played ${game.history.last}. Your move.'
+                : 'Engine played ${game.history.last}. Your move.';
     notifyListeners();
   }
-
-  /// Like [_complete] but for short, plain-text answers (chess moves): the
-  /// prompt is sent as bare text without a chat template, which is what the
-  /// small local models answer most reliably.
-  Future<String> _completePlain(
-    String prompt, {
-    int? tokenLimit,
-    double? temp,
-  }) => _complete(
-    prompt,
-    purpose: 'chess',
-    tokenLimit: tokenLimit,
-    temp: temp,
-    plain: true,
-  );
 
   void newChessGame() {
     if (generating) return;
@@ -2697,12 +2387,26 @@ class AppStore extends ChangeNotifier {
   }
 }
 
+/// Fetcher that routes adapter requests through the store's conditional cache.
+class _FetchAdapter implements HttpFetcher {
+  _FetchAdapter(this.store, {required this.bypass});
+  final AppStore store;
+  final bool bypass;
+
+  @override
+  Future<FetchResult> get(String url, {Map<String, String> headers = const {}, Duration timeout = const Duration(seconds: 18)}) async {
+    final body = await store._cachedGet(url, bypass: bypass);
+    if (body == null) throw http.ClientException('Feed returned no content');
+    return FetchResult(statusCode: 200, body: body);
+  }
+}
+
 extension on String {
   String take(int n) => length <= n ? this : substring(0, n);
 }
 
-/// Names of the ggml devices the bundled runtime exposes (CPU, HTP0,
-/// OpenCL0, ...). Run inside [Isolate.run].
+/// Names of the ggml devices the bundled runtime exposes (CPU, HTP0, ...).
+/// Run inside [Isolate.run].
 List<String>? _probeBackendsInIsolate(String? libraryPath) {
   try {
     LlamaLibrary.load(path: libraryPath ?? LlamaLibrary.defaultFileName());
