@@ -20,6 +20,10 @@ class GgufHeader {
     this.contextLength,
     this.blockCount,
     this.embeddingLength,
+    this.attentionHeadCount,
+    this.attentionHeadCountKv,
+    this.keyLength,
+    this.valueLength,
     this.fileType,
     this.alignment,
   });
@@ -33,8 +37,40 @@ class GgufHeader {
   final int? contextLength;
   final int? blockCount;
   final int? embeddingLength;
+
+  /// `<arch>.attention.head_count` — number of attention heads (query).
+  final int? attentionHeadCount;
+
+  /// `<arch>.attention.head_count_kv` — number of KV heads (GQA/MQA).
+  final int? attentionHeadCountKv;
+
+  /// `<arch>.attention.key_length` — per-head key dimension, when the file
+  /// states it explicitly. Falls back to `embeddingLength / headCount` in
+  /// [headDimension].
+  final int? keyLength;
+
+  /// `<arch>.attention.value_length` — per-head value dimension, when stated.
+  final int? valueLength;
+
   final int? fileType;
   final int? alignment;
+
+  /// Per-head key dimension that llama.cpp will use for this model, or null
+  /// when it cannot be determined from the header.
+  int? get headDimension {
+    final explicit = keyLength;
+    if (explicit != null && explicit > 0) return explicit;
+    final emb = embeddingLength, heads = attentionHeadCount;
+    if (emb != null && heads != null && heads > 0) return emb ~/ heads;
+    return null;
+  }
+
+  /// Per-head value dimension, falling back to [headDimension].
+  int? get valueDimension {
+    final explicit = valueLength;
+    if (explicit != null && explicit > 0) return explicit;
+    return headDimension;
+  }
 
   /// Whether the header looks like a GGUF the bundled runtime can read.
   ///
@@ -140,6 +176,7 @@ class GgufHeader {
     final reader = _Reader(bytes, 24);
     String? architecture, name;
     int? contextLength, blockCount, embeddingLength, fileType, alignment;
+    int? attentionHeadCount, attentionHeadCountKv, keyLength, valueLength;
     try {
       for (var i = 0; i < metadataCount && i < 4096; i++) {
         final key = reader.string();
@@ -198,6 +235,17 @@ class GgufHeader {
         if (architecture != null &&
             key == '$architecture.embedding_length')
           embeddingLength = intValue;
+        if (architecture != null &&
+            key == '$architecture.attention.head_count')
+          attentionHeadCount = intValue;
+        if (architecture != null &&
+            key == '$architecture.attention.head_count_kv')
+          attentionHeadCountKv = intValue;
+        if (architecture != null && key == '$architecture.attention.key_length')
+          keyLength = intValue;
+        if (architecture != null &&
+            key == '$architecture.attention.value_length')
+          valueLength = intValue;
       }
     } on RangeError {
       // Header is longer than the sample; keep what was parsed so far.
@@ -214,6 +262,10 @@ class GgufHeader {
       contextLength: contextLength,
       blockCount: blockCount,
       embeddingLength: embeddingLength,
+      attentionHeadCount: attentionHeadCount,
+      attentionHeadCountKv: attentionHeadCountKv,
+      keyLength: keyLength,
+      valueLength: valueLength,
       fileType: fileType,
       alignment: alignment,
     );

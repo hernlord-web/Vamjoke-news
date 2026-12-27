@@ -33,6 +33,23 @@ For Windows, the llama.cpp runtime DLL (`windows/runtime/llama.dll`) is copied n
 Signed release builds are attached to [GitHub Releases](https://github.com/hernlord-web/Vamjoke-news/releases):
 an Android APK and a Windows zip/exe.
 
+### 1.4.0
+
+Local GGUF models now import reliably and are actually used:
+
+- Importing a GGUF no longer fails with "The GGUF file could not be opened" —
+  the private `models/` folder is created before the copy, and the file
+  picker's cache copy (which used to pile up in Android's cache) is deleted
+  after the import.
+- Multi-select imports every picked file; split GGUF shards are imported
+  together and the first shard is selected so llama.cpp finds the others.
+- An imported model is loaded immediately after import (it was previously
+  listed but never loaded), and the app now shows when it is ready for chat.
+- Loading is more robust: the KV cache type is chosen from the model's head
+  dimensions, and a model that still fails to create a context is retried
+  once with a conservative CPU/f16-KV configuration.
+- Unloading releases the model and the next question reloads it.
+
 ## Privacy
 
 News is fetched directly from public RSS endpoints. Chat prompts and summaries go only to the model you configure — on-device GGUF by default, or the online provider you pick. No account, no telemetry.

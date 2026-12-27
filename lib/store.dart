@@ -122,11 +122,17 @@ class AppStore extends ChangeNotifier {
     Directory? documents,
     this.testHttp,
     this.testFilePicker,
+    this.testRuntimeLibrary,
   }) : supportOverride = support,
        documentsOverride = documents;
   final Directory? supportOverride, documentsOverride;
   final http.Client? testHttp;
   final FilePicker? testFilePicker;
+
+  /// Test seam: path to a real `libllama.so` (or `llama.dll`) to load instead
+  /// of the bundled runtime. Only used by tests, e.g. to prove a real GGUF
+  /// imports and runs through [LlamaEngine] on a development machine.
+  final String? testRuntimeLibrary;
   Database? _db;
   String _bootError = '';
   Directory? _support, _cache;
@@ -1303,6 +1309,28 @@ class AppStore extends ChangeNotifier {
     }
   }
 
+  /// The private folder every imported model is stored in.
+  ///
+  /// The directory is created on demand: an import must never assume a
+  /// previous scan ran. On Android the folder can be missing when the app
+  /// booted with a partial setup (SQLite/keystore error) or after the OS
+  /// cleared app storage — importing then failed with "cannot open file ...
+  /// No such file or directory", which surfaced to the user as "the GGUF file
+  /// could not be opened".
+  Future<Directory> _modelsDir() async {
+    final dir = Directory(p.join(_support!.path, 'models'));
+    await dir.create(recursive: true);
+    return dir;
+  }
+
+  /// Sanitises a picked file name into a safe file name for app storage.
+  static String _safeModelName(String name) =>
+      p.basename(name).replaceAll(RegExp(r'[^a-zA-Z0-9._ -]'), '_');
+
+  /// Imports picked GGUF file(s) into private app storage.
+  ///
+  /// Every picked file is copied (a split model is picked as a set of
+  /// shards), verified to be a GGUF container, then listed and loaded.
   Future<void> importModel() async {
     if (busy) return;
     try {
@@ -1323,118 +1351,102 @@ class AppStore extends ChangeNotifier {
         allowMultiple: true,
         withData: false,
       );
-      final files = result?.files ?? const <PlatformFile>[];
-      if (files.isEmpty) return;
-      final file = files.first;
-      // A split GGUF must be imported as a complete set of shards.
-      if (files.length == 1 && file.path != null) {
-        final siblings = await _splitSiblingsFor(file.path!);
-        if (siblings.isNotEmpty) {
-          await _importSplitShards(files, siblings);
+      final picked = result?.files ?? const <PlatformFile>[];
+      if (picked.isEmpty) return;
+      for (final f in picked) {
+        if (f.size > 12 * 1024 * 1024 * 1024) {
+          status =
+              'Choose a GGUF under 12 GB. Tiny quantized models are recommended.';
+          notifyListeners();
           return;
         }
-      }
-      if (file.size > 12 * 1024 * 1024 * 1024) {
-        status =
-            'Choose a GGUF under 12 GB. Tiny quantized models are recommended.';
-        notifyListeners();
-        return;
-      }
-      if (file.path == null && file.bytes == null) {
-        status =
-            'The file picker did not provide access to this model. Copy it to app storage and try again.';
-        notifyListeners();
-        return;
+        if (f.path == null && f.bytes == null) {
+          status =
+              'The file picker did not provide access to this model. Copy it to app storage and try again.';
+          notifyListeners();
+          return;
+        }
       }
       busy = true;
-      status = 'Importing GGUF into private app storage…';
-      notifyListeners();
-      final name = p
-          .basename(file.name)
-          .replaceAll(RegExp(r'[^a-zA-Z0-9._ -]'), '_');
-      final target = p.join(_support!.path, 'models', name);
-      final temp = '$target.importing';
-      var copied = 0;
-      RandomAccessFile? output;
-      try {
-        // Re-importing the same file replaces the old copy safely via rename.
-        output = await File(temp).open(mode: FileMode.write);
-        if (file.path != null) {
-          final source = await File(file.path!).open();
-          try {
-            const chunk = 2 * 1024 * 1024;
-            while (true) {
-              final bytes = await source.read(chunk);
-              if (bytes.isEmpty) break;
-              await output.writeFrom(bytes);
-              copied += bytes.length;
-              if (copied > 12 * 1024 * 1024 * 1024) {
-                throw const FormatException('Choose a GGUF under 12 GB.');
-              }
-              if (copied % (16 * 1024 * 1024) < chunk) {
-                status =
-                    'Importing GGUF · ${(copied / 1048576).toStringAsFixed(0)} MB copied…';
-                notifyListeners();
-              }
-            }
-          } finally {
-            await source.close();
+
+      // A single picked shard is only useful with its siblings: on desktop
+      // the rest sit next to the file, on Android the picker only copies the
+      // picked file into its cache so the user must pick every shard.
+      var files = List<PlatformFile>.of(picked);
+      if (files.length == 1 && files.first.path != null) {
+        final siblings = await _splitSiblingsFor(files.first.path!);
+        if (siblings.isNotEmpty) {
+          for (final s in siblings) {
+            if (p.basename(s) == p.basename(files.first.path!)) continue;
+            files.add(
+              PlatformFile(
+                name: p.basename(s),
+                path: s,
+                size: File(s).lengthSync(),
+              ),
+            );
           }
-        } else if (file.bytes != null) {
-          await output.writeFrom(file.bytes!);
-          copied = file.bytes!.length;
-        } else {
-          status = 'Could not read the selected GGUF.';
-          return;
         }
-        await output.flush();
-        await output.close();
-        output = null;
-        // Accept the file and let llama.cpp decide what it can run.
-        //
-        // The only thing rejected here is a file that is not a GGUF container
-        // at all (wrong magic) or is too small to hold weights. Architecture,
-        // quantization and metadata completeness are deliberately NOT
-        // checked: an earlier version rejected any file whose architecture
-        // was missing from a hand-written list, which blocked valid `qwen35`
-        // and `gemma4` models before the runtime ever saw them.
-        final info = await GgufHeader.read(temp);
-        if (copied < GgufHeader.minimumBytes) {
-          throw FormatException(
-            'This file is only $copied bytes, too small to be a model. The '
-            'download or copy was interrupted — import it again.',
-          );
+      }
+      final skipped = <String>[];
+      final imported = <String>[];
+      var done = 0;
+      for (final file in files) {
+        done++;
+        status =
+            files.length > 1
+                ? 'Importing GGUF $done/${files.length}: ${file.name}…'
+                : 'Importing GGUF into private app storage…';
+        notifyListeners();
+        try {
+          final target = await _importPickedFile(file);
+          imported.add(target);
+          // The picker kept a cached copy of the picked file; it is not
+          // needed once the model lives in app storage and only bloats the
+          // system cache (Android "Cache" can grow to hundreds of MB).
+          await _cleanupPickerCopy(file.path);
+        } on FormatException catch (e) {
+          if (files.length == 1) rethrow;
+          // With several files picked, a non-GGUF extra (e.g. a README)
+          // should not abort the real model import.
+          skipped.add('${file.name}: ${e.message}');
         }
-        if (info == null || info.magic != 'GGUF') {
-          // Spell out what was actually found so the user can tell a
-          // truncated download from a wrong file type.
-          final head = await _readHeadBytes(temp, 8);
-          final seen = head.isEmpty
-              ? 'an empty file'
-              : '“${_printable(head)}”';
-          throw FormatException(
-            'This file is not a GGUF model: it starts with $seen instead of '
-            'the GGUF header. If this is a split model, import every shard; '
-            'if it was just downloaded, download it again.',
-          );
-        }
-        await File(temp).rename(target);
-      } catch (_) {
-        await output?.close();
-        if (await File(temp).exists()) await File(temp).delete();
-        rethrow;
+      }
+      if (imported.isEmpty) {
+        throw FormatException(
+          skipped.isEmpty
+              ? 'No GGUF file could be imported.'
+              : 'No GGUF file could be imported (${skipped.first}).',
+        );
       }
       await _scanModels();
+      // Prefer the first shard of a split model when several were imported.
+      var target = imported.first;
+      for (final path in imported) {
+        if (splitGgufShardIndex(path) == 1) {
+          target = path;
+          break;
+        }
+      }
       activeModel = target;
-      final imported = models.where((m) => m.path == target).firstOrNull;
-      if (imported?.problem != null) {
+      final model = models.where((m) => m.path == target).firstOrNull;
+      if (model?.problem != null) {
         status =
-            'Imported ${p.basename(target)}, but it cannot run: ${imported!.problem!.title}. ${imported.problem!.reason}';
-        modelState = imported.problem!.title;
+            'Imported ${p.basename(target)}, but it cannot run: ${model!.problem!.title}. ${model.problem!.reason}';
+        modelState = model.problem!.title;
       } else {
+        final what =
+            imported.length > 1
+                ? '${imported.length} shards'
+                : 'Model imported';
         status =
-            'Model imported (${imported?.info?.summary ?? p.basename(target)}). Loading it…';
+            '$what (${model?.info?.summary ?? p.basename(target)}). Loading it…';
         modelState = 'Ready to load';
+        // loadModel() refuses to start while an import is in flight, so the
+        // import must be marked finished before loading. (It used to call
+        // loadModel() while busy was still true, so an imported model was
+        // listed but never actually loaded or used.)
+        busy = false;
         notifyListeners();
         await loadModel();
       }
@@ -1443,6 +1455,120 @@ class AppStore extends ChangeNotifier {
     } finally {
       busy = false;
       notifyListeners();
+    }
+  }
+
+  /// Copies one picked file into the private models folder and checks that
+  /// it really is a GGUF container. Returns the final path.
+  Future<String> _importPickedFile(PlatformFile file) async {
+    final dir = await _modelsDir();
+    final name = _safeModelName(file.name);
+    final target = p.join(dir.path, name);
+    final temp = '$target.importing';
+    var copied = 0;
+    RandomAccessFile? output;
+    try {
+      // Re-importing the same file replaces the old copy safely via rename.
+      output = await File(temp).open(mode: FileMode.write);
+      if (file.path != null) {
+        final source = File(file.path!);
+        if (!await source.exists()) {
+          throw const FormatException(
+            'The file the picker handed over is no longer there. On phones the '
+            'system can clear the picker cache when storage is low — pick the '
+            'model again.',
+          );
+        }
+        final input = await source.open();
+        try {
+          const chunk = 2 * 1024 * 1024;
+          while (true) {
+            final bytes = await input.read(chunk);
+            if (bytes.isEmpty) break;
+            await output.writeFrom(bytes);
+            copied += bytes.length;
+            if (copied > 12 * 1024 * 1024 * 1024) {
+              throw const FormatException('Choose a GGUF under 12 GB.');
+            }
+            if (copied % (16 * 1024 * 1024) < chunk) {
+              status =
+                  'Importing GGUF · ${(copied / 1048576).toStringAsFixed(0)} MB copied…';
+              notifyListeners();
+            }
+          }
+        } finally {
+          await input.close();
+        }
+      } else if (file.bytes != null) {
+        await output.writeFrom(file.bytes!);
+        copied = file.bytes!.length;
+      } else {
+        throw const FormatException('Could not read the selected GGUF.');
+      }
+      await output.flush();
+      await output.close();
+      output = null;
+      // Accept the file and let llama.cpp decide what it can run.
+      //
+      // The only thing rejected here is a file that is not a GGUF container
+      // at all (wrong magic) or is too small to hold weights. Architecture,
+      // quantization and metadata completeness are deliberately NOT
+      // checked: an earlier version rejected any file whose architecture
+      // was missing from a hand-written list, which blocked valid `qwen35`
+      // and `gemma4` models before the runtime ever saw them.
+      final info = await GgufHeader.read(temp);
+      if (copied < GgufHeader.minimumBytes) {
+        throw FormatException(
+          'This file is only $copied bytes, too small to be a model. The '
+          'download or copy was interrupted — import it again.',
+        );
+      }
+      if (info == null || info.magic != 'GGUF') {
+        // Spell out what was actually found so the user can tell a
+        // truncated download from a wrong file type.
+        final head = await _readHeadBytes(temp, 8);
+        final seen = head.isEmpty ? 'an empty file' : '\u201c${_printable(head)}\u201d';
+        throw FormatException(
+          'This file is not a GGUF model: it starts with $seen instead of '
+          'the GGUF header. If this is a split model, import every shard; '
+          'if it was just downloaded, download it again.',
+        );
+      }
+      await File(temp).rename(target);
+      return target;
+    } catch (_) {
+      await output?.close();
+      try {
+        if (await File(temp).exists()) await File(temp).delete();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// Removes the cached copy the file picker made of a picked file.
+  ///
+  /// The picker copies every picked file into the app cache
+  /// (`cacheDir/file_picker/<timestamp>/<name>` on Android). Keeping that
+  /// copy after the model has been imported into app storage wastes hundreds
+  /// of megabytes. Only files that live under a `file_picker` folder are
+  /// removed, so a user's own file (Windows desktop) is never touched.
+  Future<void> _cleanupPickerCopy(String? pickedPath) async {
+    if (pickedPath == null) return;
+    try {
+      final normalized = pickedPath.replaceAll('\\', '/');
+      // Android/iOS copies live in `.../file_picker/<timestamp>/<name>`.
+      if (!normalized.contains('/file_picker/')) return;
+      final file = File(pickedPath);
+      if (await file.exists()) await file.delete();
+      // The pick sits in its own per-pick folder: remove it when empty now.
+      final parent = file.parent;
+      if (p.basename(parent.path) != 'file_picker' &&
+          parent.existsSync() &&
+          parent.listSync().isEmpty) {
+        await parent.delete();
+      }
+    } catch (_) {
+      /* Cache cleanup must never fail the import. */
     }
   }
 
@@ -1460,7 +1586,9 @@ class AppStore extends ChangeNotifier {
     if (!dir.existsSync()) return const [];
     final wanted = <String>{};
     for (var i = 1; i <= count; i++) {
-      wanted.add('$prefix-${i.toString().padLeft(5, '0')}-of-${count.toString().padLeft(5, '0')}.gguf');
+      wanted.add(
+        '$prefix-${i.toString().padLeft(5, '0')}-of-${count.toString().padLeft(5, '0')}.gguf',
+      );
     }
     final found = <String>[];
     try {
@@ -1476,66 +1604,6 @@ class AppStore extends ChangeNotifier {
     if (found.length < count) return const [];
     found.sort();
     return found;
-  }
-
-  /// Imports every shard of a split GGUF, then loads the model.
-  Future<void> _importSplitShards(
-    List<PlatformFile> picked,
-    List<String> siblings,
-  ) async {
-    busy = true;
-    status = 'Importing ${siblings.length} GGUF shards…';
-    notifyListeners();
-    final modelDir = Directory(p.join(_support!.path, 'models'));
-    await modelDir.create(recursive: true);
-    var copied = 0;
-    for (final src in siblings) {
-      final name = p.basename(src);
-      final target = p.join(modelDir.path, name);
-      final temp = '$target.importing';
-      try {
-        final input = await File(src).open();
-        final output = await File(temp).open(mode: FileMode.write);
-        try {
-          const chunk = 2 * 1024 * 1024;
-          while (true) {
-            final bytes = await input.read(chunk);
-            if (bytes.isEmpty) break;
-            await output.writeFrom(bytes);
-            copied += bytes.length;
-          }
-        } finally {
-          await input.close();
-          await output.close();
-        }
-        await File(temp).rename(target);
-      } catch (_) {
-        if (await File(temp).exists()) await File(temp).delete();
-        rethrow;
-      }
-      status = 'Importing GGUF shards · ${(copied / 1048576).toStringAsFixed(0)} MB copied…';
-      notifyListeners();
-    }
-    busy = false;
-    await _scanModels();
-    // Load via the prefix; llama.cpp finds the shards itself.
-    final prefix = splitGgufPrefix(siblings.first);
-    final prefixName = prefix == null ? '' : p.basename(prefix);
-    final first = models
-        .where((m) => prefixName.isNotEmpty && m.path.endsWith(prefixName))
-        .firstOrNull;
-    if (first == null) {
-      status = 'Imported ${siblings.length} shards.';
-      notifyListeners();
-      return;
-    }
-    activeModel = first.path;
-    final info = first.info;
-    status =
-        'Imported ${siblings.length} shards (${info?.summary ?? p.basename(first.path)}). Loading it…';
-    modelState = 'Ready to load';
-    notifyListeners();
-    await loadModel();
   }
 
   /// Reads the first [n] bytes of a file, for diagnostics.
@@ -1704,6 +1772,8 @@ class AppStore extends ChangeNotifier {
   /// The Windows build ships llama.cpp's DLLs in a `runtime` folder next to
   /// the executable; Android bundles them inside the app (llama_cpp_dart AAR).
   String? _nativeLibraryPath() {
+    final testLib = testRuntimeLibrary;
+    if (testLib != null) return testLib;
     if (!Platform.isWindows) return null;
     final dir = p.join(p.dirname(Platform.resolvedExecutable), 'runtime');
     final lib = p.join(dir, 'llama.dll');
@@ -1746,7 +1816,9 @@ class AppStore extends ChangeNotifier {
     }
     // Fail fast when the native runtime is missing instead of waiting for a
     // worker isolate that will never come up (e.g. an unsupported platform).
-    if (!Platform.isAndroid && !Platform.isWindows) {
+    if (testRuntimeLibrary == null &&
+        !Platform.isAndroid &&
+        !Platform.isWindows) {
       throw const FormatException(
         'On-device GGUF runs on Android and Windows builds only.',
       );
@@ -1764,6 +1836,12 @@ class AppStore extends ChangeNotifier {
     final ctx = effectiveContext;
     final layers = _gpuLayers;
     final where = layers != 0 ? 'accelerator' : 'CPU';
+    final header = models.where((m) => m.path == path).firstOrNull?.info;
+    // q8_0 KV halves memory vs f16 but needs both head dimensions to be a
+    // multiple of the 32-value quant block. A model whose head is narrower
+    // (or odd) is rejected by llama.cpp at context creation, so skip the
+    // quantized cache up front instead of failing the load.
+    final quantizedKv = kvCacheTypeAllowed(header);
     modelState = 'Loading GGUF with $where · $threadsUsed threads · $ctx ctx…';
     notifyListeners();
     try {
@@ -1784,9 +1862,9 @@ class AppStore extends ChangeNotifier {
           nThreadsBatch: threadsUsed,
           // q8_0 KV halves memory vs f16, and generally needs FlashAttention;
           // let the runtime choose and fall back to f16 in the retry below.
-          typeK: KvCacheType.q8_0,
-          typeV: KvCacheType.q8_0,
-          flashAttn: FlashAttention.auto,
+          typeK: quantizedKv ? KvCacheType.q8_0 : KvCacheType.f16,
+          typeV: quantizedKv ? KvCacheType.q8_0 : KvCacheType.f16,
+          flashAttn: quantizedKv ? FlashAttention.auto : FlashAttention.off,
           opOffload: layers != 0,
         ),
       ).timeout(const Duration(seconds: 120));
@@ -1806,9 +1884,12 @@ class AppStore extends ChangeNotifier {
       return session;
     } catch (e) {
       await _disposeLocal();
-      if (_retryableLoadError(e)) {
+      if (retryableLoadError(e)) {
         // Retry once with the most conservative context settings: some
-        // models/backends reject quantized KV or larger batches.
+        // models/backends reject quantized KV (e.g. when a head dimension is
+        // not a multiple of the quant block), flash-attention, or larger
+        // batches. `nSeqMax` is pinned to 1 here: the library default may be
+        // higher and some builds reject it.
         try {
           final engineHandle = await LlamaEngine.spawn(
             libraryPath: _nativeLibraryPath(),
@@ -1822,6 +1903,7 @@ class AppStore extends ChangeNotifier {
               nCtx: min(ctx, 2048),
               nBatch: 64,
               nUbatch: 32,
+              nSeqMax: 1,
               nThreads: threadsUsed,
               nThreadsBatch: threadsUsed,
               typeK: KvCacheType.f16,
@@ -1839,7 +1921,9 @@ class AppStore extends ChangeNotifier {
           modelState = 'Local GGUF · ${p.basename(path)} · CPU (safe mode)';
           notifyListeners();
           return session;
-        } catch (_) {}
+        } catch (_) {
+          // Safe-mode attempt failed too; the original error is reported.
+        }
       }
       modelState = 'Could not load this GGUF';
       _nativeError = _human(e);
@@ -1850,9 +1934,33 @@ class AppStore extends ChangeNotifier {
     }
   }
 
-  /// Whether an error is worth one conservative retry (KV quant / flash-attn /
-  /// batch settings) rather than a hard failure.
-  bool _retryableLoadError(Object e) {
+  /// Whether q8_0 KV cache can be used for a model with this header.
+  ///
+  /// llama.cpp rejects a quantized K or V cache when the head dimension is
+  /// not a multiple of the quant block (32 for q8_0): "K cache type q8_0 with
+  /// block size 32 does not divide n_embd_head_k=8". Typical 7B–70B models
+  /// have 128-wide heads and are fine; tiny/experimental models with 8-wide
+  /// heads are not. When the header does not state the head dimensions we
+  /// optimistically say yes and let the runtime's own check (and the retry)
+  /// decide.
+  @visibleForTesting
+  static bool kvCacheTypeAllowed(GgufHeader? header) {
+    if (header == null) return true;
+    final k = header.headDimension, v = header.valueDimension;
+    if (k != null && k % 32 != 0) return false;
+    if (v != null && v % 32 != 0) return false;
+    return true;
+  }
+
+  /// Whether an error is worth one conservative retry (f16 KV cache, no
+  /// flash-attention, small batches, CPU only) rather than a hard failure.
+  ///
+  /// The library strips llama.cpp's own log line from the exception, so the
+  /// error text is usually just "llama_init_from_model returned null". A
+  /// failed context creation is therefore always worth one retry with the
+  /// conservative settings above.
+  @visibleForTesting
+  static bool retryableLoadError(Object e) {
     final s = e.toString().toLowerCase();
     if (s.contains('out of memory') || s.contains('failed to allocate')) {
       return true;
@@ -1860,7 +1968,16 @@ class AppStore extends ChangeNotifier {
     if (s.contains('kv') || s.contains('flash') || s.contains('batch')) {
       return true;
     }
+    if (s.contains('cache type') || s.contains('cache')) return true;
+    if (s.contains('divide') || s.contains('block size')) return true;
     if (s.contains('unsupported') || s.contains('not supported')) return true;
+    // Context creation returned null: the conservative f16/no-flash settings
+    // are the next thing to try.
+    if (s.contains('llama_init_from_model') ||
+        s.contains('failed to create context') ||
+        s.contains('failed to initialize')) {
+      return true;
+    }
     return false;
   }
 
