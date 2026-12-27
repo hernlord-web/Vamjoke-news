@@ -2315,18 +2315,29 @@ class SettingsPage extends StatelessWidget {
                         ),
                         if (store.activeModel != null)
                           Padding(
-                            padding: const EdgeInsets.fromLTRB(0, 6, 0, 0),
+                            padding: const EdgeInsets.fromLTRB(0, 6, 0, 2),
                             child: Row(
                               children: [
                                 OutlinedButton.icon(
-                                  onPressed: null,
-                                  icon: Icon(
+                                  onPressed: store.busy || store.generating
+                                      ? null
+                                      : store.loadModel,
+                                  icon: const Icon(
+                                    Icons.play_arrow_rounded,
+                                    size: 16,
+                                  ),
+                                  label: const Text('Load model'),
+                                ),
+                                const SizedBox(width: 8),
+                                OutlinedButton.icon(
+                                  onPressed: store.generating
+                                      ? null
+                                      : store.unloadModel,
+                                  icon: const Icon(
                                     Icons.power_settings_new_rounded,
                                     size: 15,
                                   ),
-                                  label: Text(
-                                    'Use Local Models page to unload',
-                                  ),
+                                  label: const Text('Unload'),
                                 ),
                               ],
                             ),
@@ -2571,6 +2582,30 @@ class SettingsPage extends StatelessWidget {
                             style: _tileSub(context),
                           ),
                         ),
+                        if (store.acceleratorAvailable) ...[
+                          const Divider(height: 1),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            secondary: const _TileIcon(
+                              Icons.speed_rounded,
+                            ),
+                            title: Text(
+                              'Hardware acceleration',
+                              style: _tileTitle(context),
+                            ),
+                            subtitle: Text(
+                              store.useAccelerator
+                                  ? 'Offload layers to the Hexagon NPU / OpenCL GPU when available. Falls back to CPU when unsupported.'
+                                  : 'CPU only (default, coolest). Enable to try the Hexagon NPU / OpenCL GPU on Snapdragon devices.',
+                              style: _tileSub(context),
+                            ),
+                            value: store.useAccelerator,
+                            activeThumbColor: cBg(context),
+                            activeTrackColor: cMint(context),
+                            onChanged: (v) =>
+                                store.updateConfig(useAccelerator: v),
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -3091,12 +3126,35 @@ class LocalModelsPage extends StatelessWidget {
                   if (store.activeModel != null) ...[
                     const SizedBox(width: 10),
                     OutlinedButton(
+                      onPressed: store.busy || store.generating
+                          ? null
+                          : store.loadModel,
+                      child: const Text('Load'),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton(
                       onPressed: store.generating ? null : store.unloadModel,
                       child: const Text('Unload'),
                     ),
                   ],
                 ],
               ),
+              if (store.busy || store.status.contains('Import') || store.status.contains('Loading') || store.status.contains('Download'))
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (store.busy)
+                        const LinearProgressIndicator(minHeight: 2),
+                      const SizedBox(height: 6),
+                      Text(
+                        store.status,
+                        style: TextStyle(fontSize: 11, color: cMuted(context)),
+                      ),
+                    ],
+                  ),
+                ),
               const SizedBox(height: 24),
               Text(
                 'YOUR MODELS',
@@ -3176,30 +3234,126 @@ class LocalModelsPage extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: _tileTitle(context),
                         ),
-                        subtitle: Text(
-                          '${(m.bytes / 1048576).toStringAsFixed(1)} MB  ·  ${store.activeModel == m.path ? store.modelState : 'Imported, ready to select'}',
-                          style: _tileSub(context),
+                        subtitle: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              m.problem != null
+                                  ? '${(m.bytes / 1048576).toStringAsFixed(1)} MB  ·  ⚠ ${m.problem!.title}'
+                                  : '${(m.bytes / 1048576).toStringAsFixed(1)} MB${m.info?.summary.isNotEmpty == true ? '  ·  ${m.info!.summary}' : ''}',
+                              style: _tileSub(context).copyWith(
+                                color: m.problem != null ? cCoral(context) : null,
+                              ),
+                            ),
+                            if (m.problem != null)
+                              Text(
+                                m.problem!.reason,
+                                style: _tileSub(context).copyWith(fontSize: 11),
+                              )
+                            else if (store.activeModel == m.path)
+                              Text(
+                                store.modelState,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: cMint(context),
+                                ),
+                              )
+                            else
+                              Text(
+                                'Tap to select, then Load (or just ask in Chat)',
+                                style: _tileSub(context).copyWith(fontSize: 11),
+                              ),
+                          ],
                         ),
-                        trailing: IconButton(
-                          tooltip: 'Remove model from this device',
-                          onPressed: store.generating
-                              ? null
-                              : () => _confirmDeleteModel(context, store, m),
-                          icon: Icon(
-                            Icons.delete_outline_rounded,
-                            size: 19,
-                            color: cMuted(context),
-                          ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (store.activeModel == m.path && m.problem == null)
+                              IconButton(
+                                tooltip: store.modelState.startsWith('Loading')
+                                    ? 'Loading…'
+                                    : 'Load model now',
+                                onPressed: store.busy || store.generating
+                                    ? null
+                                    : store.loadModel,
+                                icon: Icon(
+                                  Icons.play_arrow_rounded,
+                                  size: 21,
+                                  color: cMint(context),
+                                ),
+                              ),
+                            IconButton(
+                              tooltip: 'Remove model from this device',
+                              onPressed: store.generating
+                                  ? null
+                                  : () => _confirmDeleteModel(context, store, m),
+                              icon: Icon(
+                                Icons.delete_outline_rounded,
+                                size: 19,
+                                color: cMuted(context),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
                   ),
               if (store.modelState != 'No model loaded')
                 Padding(
-                  padding: const EdgeInsets.only(top: 3, bottom: 14),
+                  padding: const EdgeInsets.only(top: 3, bottom: 6),
                   child: Text(
                     store.modelState,
                     style: TextStyle(fontSize: 11, color: cMint(context)),
+                  ),
+                ),
+              if (store.status.isNotEmpty &&
+                  (store.status.contains('Import') ||
+                      store.status.contains('Download') ||
+                      store.status.contains('Load') ||
+                      store.status.contains('could') ||
+                      store.status.contains('GGUF') ||
+                      store.status.contains('Model')))
+                Padding(
+                  padding: const EdgeInsets.only(top: 0, bottom: 10),
+                  child: Text(
+                    store.status,
+                    style: TextStyle(fontSize: 11, color: cMuted(context)),
+                  ),
+                ),
+              if (store.engineSupport.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 0, bottom: 14),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: cPanel(context),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: cLine(context)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'ENGINE RUNTIME',
+                          style: TextStyle(
+                            fontSize: 10,
+                            color: cMuted(context),
+                            letterSpacing: 1.4,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 5),
+                        SelectableText(
+                          store.engineSupport,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: cMuted(context),
+                            height: 1.5,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               const SizedBox(height: 19),

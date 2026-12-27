@@ -1,3 +1,4 @@
+import 'dart:isolate';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -14,11 +15,149 @@ import 'package:sqlite3/sqlite3.dart';
 
 import 'chess.dart';
 import 'domain.dart';
+import 'gguf.dart';
+export 'gguf.dart';
+
+class ModelProblem {
+  const ModelProblem(this.title, this.reason);
+  final String title, reason;
+}
 
 class LocalModel {
-  const LocalModel(this.path, this.name, this.bytes);
+  LocalModel(this.path, this.name, this.bytes);
   final String path, name;
   final int bytes;
+
+  /// Parsed GGUF header (architecture, quant, context length), when readable.
+  GgufHeader? info;
+
+  /// Non-null when the file cannot be loaded by the bundled runtime.
+  ModelProblem? problem;
+
+  bool get usable => problem == null;
+}
+
+/// Architectures the bundled llama.cpp runtime (b13023 / ggml 1.2) can load.
+/// Kept in sync with llama.cpp's `LLM_ARCH_*` table; anything outside it
+/// fails with "unknown model architecture".
+const supportedArchitectures = <String>{
+  'llama',
+  'llava',
+  'qwen',
+  'qwen2',
+  'qwen2moe',
+  'qwen2vl',
+  'qwen3',
+  'qwen3moe',
+  'qwen3vl',
+  'qwen3next',
+  'gemma',
+  'gemma2',
+  'gemma3',
+  'gemma3n',
+  'phi2',
+  'phi3',
+  'phimoe',
+  'gpt2',
+  'gptneox',
+  'gptj',
+  'gpt2moe',
+  'bloom',
+  'mpt',
+  'baichuan',
+  'starcoder',
+  'starcoder2',
+  'refact',
+  'bert',
+  'nomic-bert',
+  'jina-bert-v2',
+  'stablelm',
+  'command-r',
+  'cohere2',
+  'mistral',
+  'mistral3',
+  'mixtral',
+  'falcon',
+  'falcon-h1',
+  'grok',
+  'chatglm',
+  'glm4',
+  'glm4moe',
+  'codegeex4',
+  'internlm2',
+  'deepseek',
+  'deepseek2',
+  'deepseek3',
+  'deepseek4',
+  'falcon3',
+  'mamba',
+  'mamba2',
+  'rwkv6',
+  'xverse',
+  'minicpm',
+  'minicpm3',
+  'olmo',
+  'olmo2',
+  'olmo3',
+  'olmoe',
+  'openelm',
+  'arctic',
+  'orion',
+  'granite',
+  'granitehybrid',
+  'granitemoe',
+  'jais',
+  'jina-bert-v3',
+  'yandexgpt',
+  'smollm3',
+  'exaone',
+  'exaone4',
+  'afmoe',
+  'hunyuan',
+  'hunyuanmoe',
+  'rwkv7',
+  'bailingmoe',
+  'dflash',
+  'eagle',
+  'qwen3omni',
+  'lfm2',
+  'plamo2',
+  'seed-oss',
+  'nemotron',
+  'nemotronh',
+  'bitnet',
+  't5',
+  't5encoder',
+  'bibo',
+  'dots1',
+  'kimi-linear',
+  'minimax',
+  'step3',
+  'gpt-oss',
+};
+
+/// Indicates a download stream ended before the advertised length; the
+/// partial file is kept so the next attempt resumes with an HTTP Range.
+class _InterruptedDownload implements Exception {
+  const _InterruptedDownload();
+}
+
+/// Result of probing the native runtime for accelerators (Hexagon / OpenCL).
+class AcceleratorInfo {
+  const AcceleratorInfo({
+    required this.available,
+    required this.hexagon,
+    required this.opencl,
+    this.selected = 'CPU',
+  });
+  final bool available, hexagon, opencl;
+  final String selected;
+
+  String get summary => hexagon
+      ? 'Hexagon NPU available'
+      : opencl
+      ? 'OpenCL GPU available'
+      : 'CPU only';
 }
 
 /// A ready-made OpenAI-compatible endpoint the user can pick in Settings.
@@ -78,6 +217,21 @@ class AppStore extends ChangeNotifier {
   bool _httpReady = false;
   http.Client get _http => _httpClient!;
   bool ready = false, busy = false, generating = false, demo = false;
+
+  /// Opt-in hardware acceleration (Hexagon NPU / OpenCL) for local GGUF
+  /// models. Off by default: the app stays CPU-only on phones where the
+  /// Hexagon AAR is not validated, and can be switched on per device.
+  bool useAccelerator = false;
+
+  /// Human-readable summary of the last engine probe (backends/devices).
+  String engineSupport = '';
+
+  /// Whether the bundled runtime can offer an accelerator at all. The
+  /// Android arm64 build ships the Hexagon/OpenCL AAR; Windows ships CPU
+  /// backends (ggml-cpu, with no GPU offload).
+  bool get acceleratorAvailable => Platform.isAndroid;
+  bool _hexagonSeen = false;
+  bool _openClSeen = false;
   String status = 'Preparing your private newsroom…';
   String lastSync = 'Not synced yet',
       cloudState = 'Not connected',
@@ -212,6 +366,7 @@ class AppStore extends ChangeNotifier {
       _readArticles();
       await _prune(force: true);
       _schedule();
+      await detectAccelerators();
       if (Platform.isAndroid) {
         try {
           apiKey =
@@ -236,25 +391,62 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  static String _errText(Object e) {
+    final s = e
+        .toString()
+        .replaceFirst(RegExp(r'^(FormatException|Exception|StateError): '), '');
+    return s.length > 600 ? '${s.substring(0, 600)}…' : s;
+  }
+
   String _human(Object e) {
-    final s = e.toString();
-    if (s.contains('SocketException') ||
-        s.contains('ClientException') ||
-        s.contains('TimeoutException'))
+    final s = _errText(e);
+    final lower = s.toLowerCase();
+    if (lower.contains('socketexception') || lower.contains('clientexception'))
       return 'You appear to be offline. Saved stories and local models still work.';
+    if (lower.contains('timeout')) return 'The request timed out. Try again.';
     if (s.contains('401') || s.contains('403'))
       return 'The provider rejected the API key or request permissions.';
     if (s.contains('429'))
       return 'The provider is rate limiting requests. Try again later.';
-    if (s.contains('out of memory') ||
-        s.contains('failed to allocate') ||
-        s.contains('alloc'))
+    if (lower.contains('out of memory') ||
+        lower.contains('failed to allocate') ||
+        lower.contains('bad_alloc') ||
+        lower.contains('cannot allocate'))
       return 'Not enough memory for this model and context. Close other apps or reduce context.';
-    if (s.contains('Unsupported GGUF') ||
-        s.contains('unknown model architecture') ||
-        s.contains('load model failed'))
-      return 'This GGUF architecture is not supported by the installed runtime. Choose a compatible quantized model.';
-    return s.length > 180 ? '${s.substring(0, 180)}…' : s;
+    // llama.cpp messages that mean "this file, not this device".
+    if (lower.contains('unknown model architecture') ||
+        lower.contains('unsupported architecture') ||
+        lower.contains('please specify the architecture')) {
+      final arch = RegExp(
+        "architecture\\s*[=:]?\\s*str?['\"]?([a-z0-9_-]+)",
+      ).firstMatch(lower)?.group(1);
+      return arch == null
+          ? 'This GGUF uses a model architecture the installed runtime does not know. Choose a Qwen, Gemma, Llama, Phi, Mistral or DeepSeek GGUF.'
+          : 'Unsupported architecture “$arch”: the bundled llama.cpp cannot run it. Choose a Qwen, Gemma, Llama, Phi, Mistral or DeepSeek GGUF.';
+    }
+    if (lower.contains('unsupported gguf') ||
+        lower.contains('gguf version') ||
+        lower.contains('invalid magic') ||
+        lower.contains('not a gguf') ||
+        lower.contains('bad magic')) {
+      return 'This file is not a valid GGUF model. Re-download or re-convert it (for example with llama.cpp convert_hf_to_gguf.py).';
+    }
+    if (lower.contains('failed to load model') ||
+        lower.contains('load model failed')) {
+      return 'llama.cpp could not load this GGUF. The file may be corrupt, an unsupported architecture, or this device is low on memory.';
+    }
+    if (lower.contains('failed to open') || lower.contains('no such file')) {
+      return 'The GGUF file could not be opened. Import it again from the Local models page.';
+    }
+    if (lower.contains('failed to create context') ||
+        lower.contains('failed to initialize') ||
+        lower.contains('n_ctx')) {
+      return 'The model loaded, but its context could not be created. Lower the context window in Settings.';
+    }
+    if (lower.contains('cpu op') || lower.contains('unsupported cpu')) {
+      return 'This device’s CPU lacks an instruction this runtime needs.';
+    }
+    return s.length > 220 ? '${s.substring(0, 220)}…' : s;
   }
 
   String? _setting(String key) =>
@@ -285,6 +477,7 @@ class AppStore extends ChangeNotifier {
       'threads': threads,
       'maxTokens': maxTokens,
       'temperature': temperature,
+      'useAccelerator': useAccelerator,
     });
     if (!Platform.isAndroid && !Platform.isWindows)
       _setSetting('apiKey', apiKey);
@@ -307,6 +500,7 @@ class AppStore extends ChangeNotifier {
     threads = pick('threads', threads).clamp(1, 8);
     maxTokens = pick('maxTokens', maxTokens).clamp(32, 1024);
     temperature = pick('temperature', temperature).clamp(0, 1.5);
+    useAccelerator = pick('useAccelerator', useAccelerator);
   }
 
   void updateConfig({
@@ -324,6 +518,7 @@ class AppStore extends ChangeNotifier {
     int? threads,
     int? maxTokens,
     double? temperature,
+    bool? useAccelerator,
   }) {
     if (provider != null) this.provider = provider;
     if (apiUrl != null) this.apiUrl = apiUrl.trim();
@@ -345,8 +540,14 @@ class AppStore extends ChangeNotifier {
     if (threads != null) this.threads = threads;
     if (maxTokens != null) this.maxTokens = maxTokens;
     if (temperature != null) this.temperature = temperature;
+    if (useAccelerator != null) {
+      this.useAccelerator = useAccelerator;
+      // Backend switch needs a fresh engine on the next load.
+      if (activeModel != null && !generating) unawaited(_disposeLocal());
+    }
     _persist();
     _schedule();
+    unawaited(detectAccelerators());
   }
 
   void _schedule() {
@@ -936,16 +1137,114 @@ class AppStore extends ChangeNotifier {
     final directory = Directory(p.join(_support!.path, 'models'));
     await directory.create(recursive: true);
     await for (final file in directory.list()) {
-      if (file is File && file.path.toLowerCase().endsWith('.gguf')) {
-        final length = await file.length();
-        if (length >= 8)
-          list.add(LocalModel(file.path, p.basename(file.path), length));
-      }
+      final lower = file.path.toLowerCase();
+      if (file is! File) continue;
+      // Leave half-finished imports/downloads alone; the next run resumes them
+      // instead of presenting a truncated file as a loadable model.
+      if (lower.endsWith('.importing') || lower.endsWith('.part')) continue;
+      if (!lower.endsWith('.gguf')) continue;
+      final length = await file.length();
+      // Tiny .gguf files are still listed (and flagged) so a truncated
+      // download is visible instead of silently missing.
+      list.add(LocalModel(file.path, p.basename(file.path), length));
     }
     list.sort((a, b) => a.name.compareTo(b.name));
     models = list;
     if (activeModel != null && !models.any((m) => m.path == activeModel))
       activeModel = null;
+    await _refreshModelInfo();
+  }
+
+  /// Parse the GGUF header of every imported model so the UI can show what a
+  /// file actually is (architecture, size, quant) and flag unusable files.
+  Future<void> _refreshModelInfo() async {
+    for (final model in models) {
+      final info = await GgufHeader.read(model.path);
+      model.info = info;
+      model.problem = _modelProblem(model, info);
+    }
+    final active = models.where((m) => m.path == activeModel).firstOrNull;
+    if (active != null && active.problem != null) {
+      engineSupport = active.problem!.reason;
+      modelState = active.problem!.title;
+    }
+    notifyListeners();
+  }
+
+  /// Returns a human-readable problem when [model] cannot be loaded, or null
+  /// when the file looks loadable.
+  ModelProblem? _modelProblem(LocalModel model, GgufHeader? info) {
+    if (info == null || info.magic != 'GGUF') {
+      return const ModelProblem(
+        'Not a GGUF model',
+        'This file does not start with the GGUF header. It is not a llama.cpp model — re-download or re-convert it.',
+      );
+    }
+    if (!info.isGguf) {
+      return ModelProblem(
+        'Unsupported GGUF version',
+        'This file is GGUF v${info.version}; the bundled llama.cpp runtime reads GGUF v1–v4.',
+      );
+    }
+    if (model.bytes < GgufHeader.minimumBytes) {
+      return const ModelProblem(
+        'Truncated or empty model file',
+        'The file is only a few bytes long, so it cannot contain model weights. The download or copy was interrupted; import it again.',
+      );
+    }
+    final arch = info.architecture ?? '';
+    if (arch.isEmpty) {
+      return const ModelProblem(
+        'Missing architecture metadata',
+        'The GGUF header has no general.architecture key, so llama.cpp cannot choose a model graph for it.',
+      );
+    }
+    if (!supportedArchitectures.contains(arch)) {
+      return ModelProblem(
+        'Unsupported architecture: $arch',
+        'The bundled llama.cpp runtime does not have a graph for “$arch”. Try a Qwen, Gemma, Llama, Phi, Mistral, SmolLM or DeepSeek GGUF.',
+      );
+    }
+    final fileType = info.fileType;
+    if (fileType != null && fileType > 28) {
+      return ModelProblem(
+        'Unsupported quantization type ($fileType)',
+        'The model was exported with a quantization this llama.cpp runtime does not know.',
+      );
+    }
+    return null;
+  }
+
+  /// Tries to load the selected model right away so the user gets feedback
+  /// immediately instead of only when they first ask a question.
+  Future<void> loadModel() async {
+    if (generating || busy) return;
+    final path = activeModel;
+    if (path == null) {
+      status = 'Import or download a GGUF model first.';
+      notifyListeners();
+      return;
+    }
+    final model = models.where((m) => m.path == path).firstOrNull;
+    if (model?.problem != null) {
+      modelState = model!.problem!.title;
+      engineSupport = model.problem!.reason;
+      status = '${model.problem!.title}. ${model.problem!.reason}';
+      notifyListeners();
+      return;
+    }
+    busy = true;
+    status = 'Loading ${p.basename(path)}…';
+    notifyListeners();
+    try {
+      await _localSession();
+      status = 'Model loaded and ready for offline chat.';
+    } catch (e) {
+      status = _human(e);
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
   }
 
   Future<void> downloadModel(String name, String url) async {
@@ -962,42 +1261,24 @@ class AppStore extends ChangeNotifier {
     status = 'Downloading $name · starting…';
     notifyListeners();
     try {
-      final request = http.Request('GET', Uri.parse(url))
-        ..headers['User-Agent'] = 'VamjokeNews/1.0';
-      final response = await _http
-          .send(request)
-          .timeout(const Duration(seconds: 30));
-      if (response.statusCode != 200) {
-        await response.stream.drain<void>();
-        throw http.ClientException(
-          'Download returned HTTP ${response.statusCode}',
-        );
-      }
-      if ((response.contentLength ?? 0) > 1024 * 1024 * 1024)
-        throw const FormatException('Download exceeds the 1 GB limit.');
-      final sink = File(temp).openWrite();
-      var bytes = 0, lastTick = DateTime.now();
-      await for (final chunk in response.stream) {
-        bytes += chunk.length;
-        if (bytes > 1024 * 1024 * 1024) {
-          await sink.close();
-          throw const FormatException('Download exceeded the 1 GB limit.');
-        }
-        sink.add(chunk);
-        if (DateTime.now().difference(lastTick).inMilliseconds > 350) {
-          status =
-              'Downloading $name · ${(bytes / 1048576).toStringAsFixed(1)} MB${(response.contentLength ?? 0) > 0 ? ' / ${((response.contentLength ?? 0) / 1048576).toStringAsFixed(1)} MB' : ''}';
-          lastTick = DateTime.now();
+      var complete = false;
+      for (var attempt = 1; attempt <= 2 && !complete; attempt++) {
+        try {
+          await _downloadTo(url, temp, name);
+          complete = true;
+        } on _InterruptedDownload {
+          if (attempt == 2) {
+            throw const FormatException(
+              'The download kept stopping early. Check your connection and try again.',
+            );
+          }
+          status = 'Download of $name was interrupted; retrying…';
           notifyListeners();
         }
       }
-      await sink.flush();
-      await sink.close();
-      if ((response.contentLength ?? 0) > 0 && bytes != response.contentLength)
-        throw const FormatException('Download was interrupted; try again.');
       final file = File(temp);
-      final magic = await file.openRead(0, 4).expand((x) => x).toList();
-      if (magic.length != 4 || String.fromCharCodes(magic) != 'GGUF') {
+      final info = await GgufHeader.read(temp);
+      if (info == null || !info.isGguf) {
         await file.delete();
         throw const FormatException(
           'Downloaded file is not GGUF. Nothing was installed.',
@@ -1009,7 +1290,7 @@ class AppStore extends ChangeNotifier {
       provider = 'local';
       _persist();
       status =
-          'Downloaded $name. Ready for offline chat; model loads on first use.';
+          'Downloaded $name (${info.summary}). Ready for offline chat; model loads on first use.';
     } catch (e) {
       try {
         if (File(temp).existsSync()) await File(temp).delete();
@@ -1018,6 +1299,58 @@ class AppStore extends ChangeNotifier {
     } finally {
       busy = false;
       notifyListeners();
+    }
+  }
+
+  /// Streams [url] into [temp]. A partially written file is kept on an
+  /// interruption so the retry can resume from the last byte.
+  Future<void> _downloadTo(String url, String temp, String name) async {
+    final existing = File(temp).existsSync() ? await File(temp).length() : 0;
+    final request = http.Request('GET', Uri.parse(url))
+      ..headers['User-Agent'] = 'VamjokeNews/1.0';
+    if (existing > 0) request.headers['Range'] = 'bytes=$existing-';
+    final response = await _http
+        .send(request)
+        .timeout(const Duration(seconds: 30));
+    final resuming = response.statusCode == 206 && existing > 0;
+    if (response.statusCode != 200 && !resuming) {
+      await response.stream.drain<void>();
+      throw http.ClientException(
+        'Download returned HTTP ${response.statusCode}',
+      );
+    }
+    if (!resuming) await File(temp).delete();
+    final total = resuming
+        ? existing + (response.contentLength ?? 0)
+        : (response.contentLength ?? 0);
+    if (total > 12 * 1024 * 1024 * 1024)
+      throw const FormatException('Download exceeds the 12 GB limit.');
+    final sink = File(temp).openWrite(mode: resuming ? FileMode.append : FileMode.write);
+    var bytes = resuming ? existing : 0, lastTick = DateTime.now();
+    try {
+      await for (final chunk in response.stream) {
+        bytes += chunk.length;
+        if (bytes > 12 * 1024 * 1024 * 1024) {
+          throw const FormatException('Download exceeded the 12 GB limit.');
+        }
+        sink.add(chunk);
+        if (DateTime.now().difference(lastTick).inMilliseconds > 350) {
+          status =
+              'Downloading $name · ${(bytes / 1048576).toStringAsFixed(1)} MB${total > 0 ? ' / ${(total / 1048576).toStringAsFixed(1)} MB' : ''}';
+          lastTick = DateTime.now();
+          notifyListeners();
+        }
+      }
+      await sink.flush();
+      await sink.close();
+      // A short body means the connection dropped mid-file. Keep the bytes
+      // and signal the caller to resume.
+      if (total > 0 && bytes < total) throw const _InterruptedDownload();
+    } catch (_) {
+      try {
+        await sink.close();
+      } catch (_) {}
+      rethrow;
     }
   }
 
@@ -1052,8 +1385,10 @@ class AppStore extends ChangeNotifier {
           .replaceAll(RegExp(r'[^a-zA-Z0-9._ -]'), '_');
       final target = p.join(_support!.path, 'models', name);
       final temp = '$target.importing';
+      var copied = 0;
       RandomAccessFile? output;
       try {
+        // Re-importing the same file replaces the old copy safely via rename.
         output = await File(temp).open(mode: FileMode.write);
         if (file.path != null) {
           final source = await File(file.path!).open();
@@ -1063,8 +1398,14 @@ class AppStore extends ChangeNotifier {
               final bytes = await source.read(chunk);
               if (bytes.isEmpty) break;
               await output.writeFrom(bytes);
-              if (await output.length() > 12 * 1024 * 1024 * 1024) {
+              copied += bytes.length;
+              if (copied > 12 * 1024 * 1024 * 1024) {
                 throw const FormatException('Choose a GGUF under 12 GB.');
+              }
+              if (copied % (16 * 1024 * 1024) < chunk) {
+                status =
+                    'Importing GGUF · ${(copied / 1048576).toStringAsFixed(0)} MB copied…';
+                notifyListeners();
               }
             }
           } finally {
@@ -1072,6 +1413,7 @@ class AppStore extends ChangeNotifier {
           }
         } else if (file.bytes != null) {
           await output.writeFrom(file.bytes!);
+          copied = file.bytes!.length;
         } else {
           status = 'Could not read the selected GGUF.';
           return;
@@ -1079,11 +1421,14 @@ class AppStore extends ChangeNotifier {
         await output.flush();
         await output.close();
         output = null;
-        final header = await File(
-          temp,
-        ).openRead(0, 4).expand((b) => b).toList();
-        if (header.length != 4 || String.fromCharCodes(header) != 'GGUF') {
+        final info = await GgufHeader.read(temp);
+        if (info == null || info.magic != 'GGUF') {
           throw const FormatException('This file is not a GGUF model.');
+        }
+        if (info.architecture == null || info.architecture!.isEmpty) {
+          throw const FormatException(
+            'This GGUF file has no architecture metadata; it may be incomplete.',
+          );
         }
         await File(temp).rename(target);
       } catch (_) {
@@ -1093,8 +1438,18 @@ class AppStore extends ChangeNotifier {
       }
       await _scanModels();
       activeModel = target;
-      status = 'Model imported. Loading it on demand only.';
-      modelState = 'Ready to load';
+      final imported = models.where((m) => m.path == target).firstOrNull;
+      if (imported?.problem != null) {
+        status =
+            'Imported ${p.basename(target)}, but it cannot run: ${imported!.problem!.title}. ${imported.problem!.reason}';
+        modelState = imported.problem!.title;
+      } else {
+        status =
+            'Model imported (${imported?.info?.summary ?? p.basename(target)}). Loading it…';
+        modelState = 'Ready to load';
+        notifyListeners();
+        await loadModel();
+      }
     } catch (e) {
       status = 'Import failed safely: ${_human(e)}';
     } finally {
@@ -1105,9 +1460,12 @@ class AppStore extends ChangeNotifier {
 
   Future<void> removeModel(LocalModel model) async {
     if (generating) return;
-    await _disposeLocal();
+    if (activeModel == model.path) await _disposeLocal();
     models.removeWhere((m) => m.path == model.path);
-    if (activeModel == model.path) activeModel = null;
+    if (activeModel == model.path) {
+      activeModel = null;
+      modelState = 'No model loaded';
+    }
     try {
       await File(model.path).delete();
     } catch (_) {
@@ -1119,23 +1477,111 @@ class AppStore extends ChangeNotifier {
 
   void chooseModel(LocalModel model) {
     if (generating) return;
+    if (activeModel != model.path) {
+      // Switching models: drop the previous engine so its RAM is freed and
+      // the next question starts the new model cleanly.
+      unawaited(_disposeLocal());
+    }
     activeModel = model.path;
-    modelState = 'Ready to load on demand';
+    if (model.problem != null) {
+      modelState = model.problem!.title;
+      engineSupport = model.problem!.reason;
+    } else {
+      modelState = 'Ready to load on demand';
+      engineSupport = '';
+    }
     notifyListeners();
   }
 
   LlamaEngine? _engine;
   EngineSession? _session;
-  String? _sessionPath;
+  String? _enginePath;
+  Future<EngineSession>? _loading;
+  String _engineBackend = 'CPU';
+
   /// Last native failure reason (e.g. unsupported CPU op) to show once.
   String? _nativeError;
+
+  // ---------------------------------------------------------------------------
+  // Engine tuning
+  // ---------------------------------------------------------------------------
+
+  /// Context window actually requested from llama.cpp. Phone budgets and very
+  /// small models are clamped so a 512-token model or a 2 GB device does not
+  /// fail to allocate the KV cache.
+  int get effectiveContext {
+    var ctx = contextSize.clamp(512, 8192);
+    final model = models.where((m) => m.path == activeModel).firstOrNull;
+    final info = model?.info;
+    final trained = info?.contextLength;
+    if (trained != null && trained > 0 && ctx > trained) ctx = trained;
+    final params = info?.blockCount != null && info?.embeddingLength != null
+        ? info!.blockCount! * info.embeddingLength! * info.embeddingLength! * 12
+        : null;
+    if (params != null && params <= 800000000) {
+      // Sub-1B models rarely need more than 4k and allocate faster with less.
+      if (ctx > 4096) ctx = 4096;
+    }
+    if (Platform.isAndroid && ctx > 2048 && (params == null || params > 2000000000)) {
+      ctx = 2048;
+    }
+    return ctx;
+  }
+
+  /// Threads used for prefill/decode. `batterySafe` caps at 2 so the phone
+  /// stays cool; otherwise the configured value is used, capped at the core
+  /// count reported by Dart.
+  int get effectiveThreads {
+    final cores = Platform.numberOfProcessors;
+    final configured = batterySafe ? min(2, threads) : threads;
+    final n = configured.clamp(1, cores < 1 ? 1 : cores);
+    return n < 1 ? 1 : n;
+  }
+
+  /// Number of layers to offload to an accelerator (Hexagon NPU / OpenCL on
+  /// Android, or a GPU when one is reported). `-1` means "all layers" — the
+  /// runtime keeps unsupported layers on CPU.
+  int get _gpuLayers {
+    if (!useAccelerator || !acceleratorAvailable) return 0;
+    if (!_probeDone) return -1;
+    return (_hexagonSeen || _openClSeen) ? -1 : 0;
+  }
+  bool _probeDone = false;
+
+  /// Probe the native runtime for accelerators without loading a model.
+  /// Runs in a short-lived isolate so the main thread never touches the
+  /// native library. Results drive [_gpuLayers] and the settings diagnostics.
+  Future<void> detectAccelerators() async {
+    if (!acceleratorAvailable || _probeDone) return;
+    try {
+      final names = await _probeBackendsOnce(_nativeLibraryPath());
+      if (names != null) _applyDevices(names);
+    } catch (_) {
+      // Without a usable library the probe is unavailable; treat as CPU only.
+      _probeDone = true;
+    }
+    notifyListeners();
+  }
+
+  void _applyDevices(List<String> names) {
+    final lower = names.map((n) => n.toLowerCase()).toList();
+    _hexagonSeen = lower.any((n) => n.contains('htp') || n.contains('hexagon'));
+    _openClSeen = lower.any((n) => n.contains('opencl') || n.contains('gpu'));
+    _probeDone = true;
+  }
+
+  /// True when the loaded runtime reported something other than a plain CPU
+  /// device (Hexagon HTP, OpenCL, Metal, ...).
+  bool get isUsingAccelerator =>
+      _engine != null && _engineBackend != 'CPU' && _gpuLayers != 0;
 
   Future<void> _disposeLocal() async {
     final session = _session;
     final engine = _engine;
     _session = null;
     _engine = null;
-    _sessionPath = null;
+    _enginePath = null;
+    _engineBackend = 'CPU';
     try {
       await session?.dispose();
     } catch (_) {}
@@ -1158,49 +1604,179 @@ class AppStore extends ChangeNotifier {
     return lib;
   }
 
-  Future<EngineSession?> _localSession(String purpose) async {
+  /// Loads the selected GGUF once. Concurrent callers share the same future,
+  /// so a double tap cannot spawn two engines.
+  Future<EngineSession> _localSession() async {
+    final existing = _session;
+    if (existing != null && _enginePath == activeModel) return existing;
+    if (_loading == null) {
+      final fut = _loadLocal();
+      _loading = fut;
+      // Observe the future so a failed load is reported by the caller only
+      // (never as an unhandled async error).
+      fut.then(
+        (_) {
+          if (identical(_loading, fut)) _loading = null;
+        },
+        onError: (Object _) {
+          if (identical(_loading, fut)) _loading = null;
+        },
+      );
+    }
+    return _loading!;
+  }
+
+  Future<EngineSession> _loadLocal() async {
     final path = activeModel;
-    if (path == null || !File(path).existsSync()) return null;
-    if (_session != null && _sessionPath == purpose) return _session;
+    if (path == null || !File(path).existsSync()) {
+      throw const FormatException(
+        'Import and select a GGUF model in Settings first.',
+      );
+    }
+    // Fail fast when the native runtime is missing instead of waiting for a
+    // worker isolate that will never come up (e.g. an unsupported platform).
+    if (!Platform.isAndroid && !Platform.isWindows) {
+      throw const FormatException(
+        'On-device GGUF runs on Android and Windows builds only.',
+      );
+    }
+    final model = models.where((m) => m.path == path).firstOrNull;
+    if (model?.problem != null) {
+      throw FormatException('${model!.problem!.title}. ${model.problem!.reason}');
+    }
     await _disposeLocal();
-    final threadsUsed = batterySafe ? min(2, threads) : threads;
-    modelState = 'Loading GGUF with CPU · $threadsUsed threads…';
+    final threadsUsed = effectiveThreads;
+    final ctx = effectiveContext;
+    final layers = _gpuLayers;
+    final where = layers != 0 ? 'accelerator' : 'CPU';
+    modelState = 'Loading GGUF with $where · $threadsUsed threads · $ctx ctx…';
     notifyListeners();
     try {
-      final engine = await LlamaEngine.spawn(
+      final engineHandle = await LlamaEngine.spawn(
         libraryPath: _nativeLibraryPath(),
         modelParams: ModelParams(
           path: path,
-          gpuLayers: 0, // CPU only: no GPU wake-ups, no Adreno/Mali heat spikes
+          gpuLayers: layers,
           useMmap: true,
           useMlock: false,
         ),
         contextParams: ContextParams(
-          nCtx: contextSize,
-          nBatch: 128,
+          nCtx: ctx,
+          nBatch: 256,
           nUbatch: 64,
+          nSeqMax: 1,
           nThreads: threadsUsed,
           nThreadsBatch: threadsUsed,
+          // q8_0 KV halves memory vs f16, and generally needs FlashAttention;
+          // let the runtime choose and fall back to f16 in the retry below.
           typeK: KvCacheType.q8_0,
           typeV: KvCacheType.q8_0,
           flashAttn: FlashAttention.auto,
-          opOffload: false,
+          opOffload: layers != 0,
         ),
-      ).timeout(const Duration(seconds: 90));
-      final session = await engine.createSession();
-      _engine = engine;
+      ).timeout(const Duration(seconds: 120));
+      if (engineHandle.devices.isNotEmpty) {
+        _applyDevices(engineHandle.devices.map((d) => d.name).toList());
+      }
+      final session = await engineHandle.createSession();
+      _engine = engineHandle;
       _session = session;
-      _sessionPath = purpose;
+      _enginePath = path;
+      _engineBackend = engineHandle.primaryAcceleratorName ?? 'CPU';
       _nativeError = null;
-      modelState = 'Local GGUF · ${p.basename(path)}';
+      modelState =
+          'Local GGUF · ${p.basename(path)} · $_engineBackend · $ctx ctx';
       notifyListeners();
-      return _session;
+      unawaited(_probeEngineSupport(engineHandle));
+      return session;
     } catch (e) {
       await _disposeLocal();
+      if (_retryableLoadError(e)) {
+        // Retry once with the most conservative context settings: some
+        // models/backends reject quantized KV or larger batches.
+        try {
+          final engineHandle = await LlamaEngine.spawn(
+            libraryPath: _nativeLibraryPath(),
+            modelParams: ModelParams(
+              path: path,
+              gpuLayers: 0,
+              useMmap: true,
+              useMlock: false,
+            ),
+            contextParams: ContextParams(
+              nCtx: min(ctx, 2048),
+              nBatch: 64,
+              nUbatch: 32,
+              nThreads: threadsUsed,
+              nThreadsBatch: threadsUsed,
+              typeK: KvCacheType.f16,
+              typeV: KvCacheType.f16,
+              flashAttn: FlashAttention.off,
+              opOffload: false,
+            ),
+          ).timeout(const Duration(seconds: 120));
+          final session = await engineHandle.createSession();
+          _engine = engineHandle;
+          _session = session;
+          _enginePath = path;
+          _engineBackend = 'CPU';
+          _nativeError = null;
+          modelState = 'Local GGUF · ${p.basename(path)} · CPU (safe mode)';
+          notifyListeners();
+          return session;
+        } catch (_) {}
+      }
       modelState = 'Could not load this GGUF';
       _nativeError = _human(e);
       notifyListeners();
-      throw FormatException('This GGUF could not be loaded on this device: $_nativeError');
+      throw FormatException(
+        'This GGUF could not be loaded on this device: $_nativeError',
+      );
+    }
+  }
+
+  /// Whether an error is worth one conservative retry (KV quant / flash-attn /
+  /// batch settings) rather than a hard failure.
+  bool _retryableLoadError(Object e) {
+    final s = e.toString().toLowerCase();
+    if (s.contains('out of memory') || s.contains('failed to allocate')) {
+      return true;
+    }
+    if (s.contains('kv') || s.contains('flash') || s.contains('batch')) {
+      return true;
+    }
+    if (s.contains('unsupported') || s.contains('not supported')) return true;
+    return false;
+  }
+
+  /// After a successful load, query the native runtime from a short-lived
+  /// worker so the settings page can say which backends the build offers
+  /// (Hexagon NPU / OpenCL on Snapdragon, CPU on everything else). This is
+  /// informational only: the model is already running on [_engineBackend].
+  Future<void> _probeEngineSupport(LlamaEngine engine) async {
+    try {
+      final devices = engine.devices
+          .map((d) => '${d.name} (${d.type.name})')
+          .toList();
+      final info = LlamaVersion.systemInfo();
+      final hexagon = devices.any(
+        (d) => d.toLowerCase().contains('htp') || d.toLowerCase().contains('hexagon'),
+      );
+      final gpu = devices.any(
+        (d) => d.toLowerCase().contains('opencl') || d.toLowerCase().contains('gpu'),
+      );
+      final backend = engine.primaryAcceleratorName ?? 'CPU';
+      engineSupport = [
+        'Backend: $backend',
+        if (hexagon) 'Hexagon NPU: available',
+        if (gpu) 'OpenCL GPU: available',
+        if (!hexagon && !gpu) 'Accelerators: none (CPU only on this build)',
+        if (devices.isNotEmpty) 'Devices: ${devices.join(', ')}',
+        if (info.isNotEmpty) info,
+      ].join('\n');
+      notifyListeners();
+    } catch (_) {
+      /* Diagnostic only. */
     }
   }
 
@@ -1224,7 +1800,6 @@ class AppStore extends ChangeNotifier {
 
   Timer? _idleTimer;
 
-  /// Pull the JSON-ish answer out of whatever the model wrote.
   String _stripThink(String text) => text.replaceAll(
     RegExp(r'<think>.*?</think>', dotAll: true),
     '',
@@ -1300,56 +1875,160 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
     try {
       if (provider == 'local') {
-        final session = await _localSession(purpose);
-        if (session == null)
-          throw const FormatException(
-            'Import and select a GGUF model in Settings first.',
-          );
-        final template = _promptTemplate(prompt, _family());
-        final useTemplate =
-            _engine!.modelChatTemplate != null &&
-            _engine!.modelChatTemplate!.isNotEmpty;
-        // Render the model's embedded chat template when available. User/reply text is not inserted as a raw template.
-        String? raw;
-        if (useTemplate) {
-          try {
-            raw = await _engine!.renderChat([
-              ChatMessage.system(
-                'You are Vamjoke, a concise, accurate local assistant.',
-              ),
-              ChatMessage.user(prompt),
-            ], addAssistant: true);
-          } catch (_) {
-            raw = null;
-          }
-        }
-        final input = raw ?? template;
+        final session = await _localSession();
+        final engineHandle = _engine!;
         final output = StringBuffer();
         final params = SamplerParams(
           temperature: temp ?? temperature,
-          topK: 30,
-          topP: .9,
+          topK: 40,
+          topP: .92,
           minP: .05,
-          repeatPenalty: 1.08,
+          repeatPenalty: 1.1,
+          penaltyLastN: 64,
         );
-        await for (final event in session.generate(
-          prompt: input,
-          addSpecial: false,
-          maxTokens: tokenLimit ?? maxTokens,
-          sampler: params,
-        )) {
-          if (stopRequested) break;
-          if (event is TokenEvent) {
-            output.write(event.text);
-            if (stream) {
-              _pending.write(event.text);
-              streamStatus = output.toString();
-              notifyListeners();
+        final maxOut = tokenLimit ?? maxTokens;
+        // Stream on the first try; if the prompt is too long for the context,
+        // retry once with a trimmed prompt and context-shift enabled.
+        StreamSubscription<GenerationEvent>? sub;
+        Future<void> run(String input, int limit) async {
+          final done = Completer<void>();
+          var written = 0, lastUi = 0;
+          void finish() {
+            if (!done.isCompleted) done.complete();
+          }
+
+          sub = session
+              .generate(
+                prompt: input,
+                addSpecial: false,
+                maxTokens: limit,
+                sampler: params,
+                shiftPolicy: engineHandle.canShift
+                    ? ContextShiftPolicy.auto
+                    : ContextShiftPolicy.off,
+              )
+              .listen(
+                (event) {
+                  if (stopRequested) {
+                    sub?.cancel();
+                    finish();
+                    return;
+                  }
+                  if (event is TokenEvent) {
+                    output.write(event.text);
+                    written++;
+                    // Repaint the chat bubble at ~15 fps, not per token: a
+                    // notifyListeners per token stalls the UI on long answers.
+                    final now = DateTime.now().millisecondsSinceEpoch;
+                    if (stream && now - lastUi >= 66) {
+                      lastUi = now;
+                      streamStatus = output.toString();
+                      notifyListeners();
+                    }
+                  } else if (event is DoneEvent) {
+                    finish();
+                  }
+                },
+                onError: (Object e, StackTrace st) {
+                  if (!done.isCompleted) done.completeError(e, st);
+                },
+                onDone: finish,
+                cancelOnError: true,
+              );
+          await done.future;
+          await sub?.cancel();
+          if (written == 0 && !stopRequested) {
+            throw const FormatException(
+              'The model produced no text. It may be too small for this task, or the prompt exceeded its context.',
+            );
+          }
+        }
+
+        final messages = <ChatMessage>[
+          ChatMessage.system(
+            'You are Vamjoke, a concise, accurate local assistant. Answer in the user\'s language. If you do not know, say so.',
+          ),
+          ChatMessage.user(prompt),
+        ];
+        String input = _promptTemplate(prompt, _family());
+        var rendered = false;
+        if (engineHandle.modelChatTemplate != null &&
+            engineHandle.modelChatTemplate!.isNotEmpty) {
+          try {
+            input = await engineHandle.renderChat(messages, addAssistant: true);
+            rendered = true;
+          } catch (_) {
+            rendered = false;
+          }
+        }
+        if (!rendered) {
+          // The runtime could not classify the embedded template; try a
+          // sentinel that llama.cpp's matcher recognises for the family.
+          final family = _family();
+          final sentinel = switch (family) {
+            'gemma' => KnownChatTemplates.gemma,
+            'llama' => KnownChatTemplates.llama3,
+            'mistral' => KnownChatTemplates.mistral,
+            'phi' => KnownChatTemplates.phi3,
+            'deepseek' => KnownChatTemplates.deepseek,
+            _ => KnownChatTemplates.chatml,
+          };
+          try {
+            input = await engineHandle.renderChat(
+              messages,
+              templateOverride: sentinel,
+              addAssistant: true,
+            );
+          } catch (_) {
+            /* Keep the hand-written _promptTemplate fallback. */
+          }
+        }
+        final budget = effectiveContext;
+        // Rough guard: ~3.5 bytes per token; trim a huge prompt before the
+        // native tokenizer rejects the whole request.
+        if (input.length > budget * 3) {
+          input = input.substring(0, budget * 3);
+        }
+        try {
+          await run(input, maxOut);
+        } catch (e) {
+          final msg = e.toString().toLowerCase();
+          final contextFull = msg.contains('context') ||
+              msg.contains('n_ctx') ||
+              msg.contains('exceed') ||
+              msg.contains('too long');
+          if (!contextFull || stopRequested) rethrow;
+          // Context overflow: unload and reload with a fresh session, then
+          // retry with the prompt cut roughly in half.
+          await _disposeLocal();
+          final fresh = await _localSession();
+          output.clear();
+          final half = (input.length ~/ 2).clamp(256, input.length);
+          final retryEvents = fresh.generate(
+            prompt: input.substring(0, half),
+            addSpecial: false,
+            maxTokens: min(maxOut, 256),
+            sampler: params,
+          );
+          await for (final event in retryEvents) {
+            if (stopRequested) break;
+            if (event is TokenEvent) {
+              output.write(event.text);
+              if (stream) {
+                streamStatus = output.toString();
+                notifyListeners();
+              }
             }
           }
         }
         _scheduleIdleUnload();
-        return _stripThink(output.toString());
+        final text = _stripThink(output.toString()).trim();
+        if (text.isEmpty) {
+          throw const FormatException(
+            'The model produced no text. It may be too small for this task, or the prompt exceeded its context.',
+          );
+        }
+        return text;
       }
       final endpoint = safeApiEndpoint(apiUrl)!;
       final req = http.Request('POST', Uri.parse(endpoint))
@@ -1543,3 +2222,17 @@ class AppStore extends ChangeNotifier {
 extension on String {
   String take(int n) => length <= n ? this : substring(0, n);
 }
+
+/// Names of the ggml devices the bundled runtime exposes (CPU, HTP0,
+/// OpenCL0, ...). Run inside [Isolate.run].
+List<String>? _probeBackendsInIsolate(String? libraryPath) {
+  try {
+    LlamaLibrary.load(path: libraryPath ?? LlamaLibrary.defaultFileName());
+    return LlamaBackends.list().map((d) => d.name).toList();
+  } catch (_) {
+    return null;
+  }
+}
+
+Future<List<String>?> _probeBackendsOnce(String? libraryPath) =>
+    Isolate.run(() => _probeBackendsInIsolate(libraryPath));
