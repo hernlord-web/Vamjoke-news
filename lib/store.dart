@@ -16,6 +16,7 @@ import 'package:sqlite3/sqlite3.dart';
 import 'chess.dart';
 import 'domain.dart';
 import 'gguf.dart';
+import 'runtime_arch.dart';
 export 'gguf.dart';
 
 class ModelProblem {
@@ -34,107 +35,23 @@ class LocalModel {
   /// Non-null when the file cannot be loaded by the bundled runtime.
   ModelProblem? problem;
 
+  /// Advisory, non-blocking note about this model (unknown architecture,
+  /// unusual quantization). Never prevents loading.
+  String? note;
+
   bool get usable => problem == null;
 }
 
-/// Architectures the bundled llama.cpp runtime (b13023 / ggml 1.2) can load.
-/// Kept in sync with llama.cpp's `LLM_ARCH_*` table; anything outside it
-/// fails with "unknown model architecture".
-const supportedArchitectures = <String>{
-  'llama',
-  'llava',
-  'qwen',
-  'qwen2',
-  'qwen2moe',
-  'qwen2vl',
-  'qwen3',
-  'qwen3moe',
-  'qwen3vl',
-  'qwen3next',
-  'gemma',
-  'gemma2',
-  'gemma3',
-  'gemma3n',
-  'phi2',
-  'phi3',
-  'phimoe',
-  'gpt2',
-  'gptneox',
-  'gptj',
-  'gpt2moe',
-  'bloom',
-  'mpt',
-  'baichuan',
-  'starcoder',
-  'starcoder2',
-  'refact',
-  'bert',
-  'nomic-bert',
-  'jina-bert-v2',
-  'stablelm',
-  'command-r',
-  'cohere2',
-  'mistral',
-  'mistral3',
-  'mixtral',
-  'falcon',
-  'falcon-h1',
-  'grok',
-  'chatglm',
-  'glm4',
-  'glm4moe',
-  'codegeex4',
-  'internlm2',
-  'deepseek',
-  'deepseek2',
-  'deepseek3',
-  'deepseek4',
-  'falcon3',
-  'mamba',
-  'mamba2',
-  'rwkv6',
-  'xverse',
-  'minicpm',
-  'minicpm3',
-  'olmo',
-  'olmo2',
-  'olmo3',
-  'olmoe',
-  'openelm',
-  'arctic',
-  'orion',
-  'granite',
-  'granitehybrid',
-  'granitemoe',
-  'jais',
-  'jina-bert-v3',
-  'yandexgpt',
-  'smollm3',
-  'exaone',
-  'exaone4',
-  'afmoe',
-  'hunyuan',
-  'hunyuanmoe',
-  'rwkv7',
-  'bailingmoe',
-  'dflash',
-  'eagle',
-  'qwen3omni',
-  'lfm2',
-  'plamo2',
-  'seed-oss',
-  'nemotron',
-  'nemotronh',
-  'bitnet',
-  't5',
-  't5encoder',
-  'bibo',
-  'dots1',
-  'kimi-linear',
-  'minimax',
-  'step3',
-  'gpt-oss',
-};
+/// Architectures the bundled llama.cpp runtime can load.
+///
+/// The list is discovered from the shipped native library at runtime (see
+/// `RuntimeArchitectures`) so it can never go stale the way a hard-coded
+/// table did: when llama.cpp gained `qwen35` and `gemma4` but this list did
+/// not, valid models were rejected before llama.cpp ever saw them.
+///
+/// Anything outside the set is still *loadable* — llama.cpp has the final
+/// say — so this is used for reporting only, never to block an import.
+final Set<String> supportedArchitectures = RuntimeArchitectures.instance.names;
 
 /// Indicates a download stream ended before the advertised length; the
 /// partial file is kept so the next attempt resumes with an HTTP Range.
@@ -415,21 +332,37 @@ class AppStore extends ChangeNotifier {
       return 'Not enough memory for this model and context. Close other apps or reduce context.';
     // llama.cpp messages that mean "this file, not this device".
     if (lower.contains('unknown model architecture') ||
+        lower.contains('unsupported model architecture') ||
         lower.contains('unsupported architecture') ||
         lower.contains('please specify the architecture')) {
       final arch = RegExp(
         "architecture\\s*[=:]?\\s*str?['\"]?([a-z0-9_-]+)",
       ).firstMatch(lower)?.group(1);
       return arch == null
-          ? 'This GGUF uses a model architecture the installed runtime does not know. Choose a Qwen, Gemma, Llama, Phi, Mistral or DeepSeek GGUF.'
-          : 'Unsupported architecture “$arch”: the bundled llama.cpp cannot run it. Choose a Qwen, Gemma, Llama, Phi, Mistral or DeepSeek GGUF.';
+          ? 'This GGUF uses a model architecture the bundled runtime does not know. The runtime in this build cannot run it.'
+          : 'The bundled runtime has no model graph for architecture “$arch”. This build of Vamjoke News cannot run that architecture.';
+    }
+    if (lower.contains('ggufv1 is no longer supported')) {
+      return 'This file uses the old GGUF v1 format, which llama.cpp no longer reads. Re-convert it with llama.cpp convert_hf_to_gguf.py.';
+    }
+    if (lower.contains('bad gguf version') ||
+        lower.contains('gguf version') ||
+        lower.contains('only supports up to version')) {
+      final v = RegExp(r'version\s+(\d+)').firstMatch(lower)?.group(1);
+      return 'This file uses a GGUF version the bundled runtime does not read'
+          '${v == null ? '' : ' (v$v)'}. Re-export it with a current llama.cpp.';
+    }
+    if (lower.contains('invalid magic characters')) {
+      return 'This file does not start with the GGUF header. It is not a llama.cpp model — re-download or re-convert it.';
     }
     if (lower.contains('unsupported gguf') ||
-        lower.contains('gguf version') ||
         lower.contains('invalid magic') ||
         lower.contains('not a gguf') ||
         lower.contains('bad magic')) {
       return 'This file is not a valid GGUF model. Re-download or re-convert it (for example with llama.cpp convert_hf_to_gguf.py).';
+    }
+    if (lower.contains('failed to open gguf')) {
+      return 'The GGUF file could not be opened by the runtime. If this is a split model, import every shard into app storage.';
     }
     if (lower.contains('failed to load model') ||
         lower.contains('load model failed')) {
@@ -1132,6 +1065,10 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Re-scans the models folder. Public so tests can observe how the app
+  /// classifies a file without going through the file picker.
+  Future<void> scanModelsForTesting() => _scanModels();
+
   Future<void> _scanModels() async {
     final list = <LocalModel>[];
     final directory = Directory(p.join(_support!.path, 'models'));
@@ -1162,6 +1099,7 @@ class AppStore extends ChangeNotifier {
       final info = await GgufHeader.read(model.path);
       model.info = info;
       model.problem = _modelProblem(model, info);
+      model.note = _modelNote(info);
     }
     final active = models.where((m) => m.path == activeModel).firstOrNull;
     if (active != null && active.problem != null) {
@@ -1173,7 +1111,20 @@ class AppStore extends ChangeNotifier {
 
   /// Returns a human-readable problem when [model] cannot be loaded, or null
   /// when the file looks loadable.
+  ///
+  /// The bar for a hard failure is deliberately low: only things llama.cpp
+  /// cannot possibly recover from are reported here. Architecture and
+  /// quantization are *not* blockers — llama.cpp owns that decision and will
+  /// say so itself if it cannot run the model. An earlier version rejected
+  /// any file whose architecture was missing from a hand-written list, which
+  /// blocked valid `qwen35` and `gemma4` models outright.
   ModelProblem? _modelProblem(LocalModel model, GgufHeader? info) {
+    if (model.bytes < GgufHeader.minimumBytes) {
+      return const ModelProblem(
+        'Truncated or empty model file',
+        'The file is only a few bytes long, so it cannot contain model weights. The download or copy was interrupted; import it again.',
+      );
+    }
     if (info == null || info.magic != 'GGUF') {
       return const ModelProblem(
         'Not a GGUF model',
@@ -1183,34 +1134,32 @@ class AppStore extends ChangeNotifier {
     if (!info.isGguf) {
       return ModelProblem(
         'Unsupported GGUF version',
-        'This file is GGUF v${info.version}; the bundled llama.cpp runtime reads GGUF v1–v4.',
+        'This file is GGUF v${info.version}. The bundled runtime reads GGUF v2–v4; older files may still load.',
       );
     }
-    if (model.bytes < GgufHeader.minimumBytes) {
-      return const ModelProblem(
-        'Truncated or empty model file',
-        'The file is only a few bytes long, so it cannot contain model weights. The download or copy was interrupted; import it again.',
-      );
-    }
+    return null;
+  }
+
+  /// A short, non-blocking note about a model that may still work.
+  ///
+  /// This is advisory only: it never prevents loading. It exists so the user
+  /// understands a model that the app cannot describe in detail (unknown
+  /// architecture, unusual quantization) instead of seeing a silent import.
+  String? _modelNote(GgufHeader? info) {
+    if (info == null || info.magic != 'GGUF') return null;
     final arch = info.architecture ?? '';
     if (arch.isEmpty) {
-      return const ModelProblem(
-        'Missing architecture metadata',
-        'The GGUF header has no general.architecture key, so llama.cpp cannot choose a model graph for it.',
-      );
+      return 'No architecture metadata in the header; the runtime will '
+          'determine the model type itself.';
     }
     if (!supportedArchitectures.contains(arch)) {
-      return ModelProblem(
-        'Unsupported architecture: $arch',
-        'The bundled llama.cpp runtime does not have a graph for “$arch”. Try a Qwen, Gemma, Llama, Phi, Mistral, SmolLM or DeepSeek GGUF.',
-      );
+      return 'Architecture “$arch” is not in the runtime’s known list. It may '
+          'still load — the runtime has the final say.';
     }
     final fileType = info.fileType;
     if (fileType != null && fileType > 28) {
-      return ModelProblem(
-        'Unsupported quantization type ($fileType)',
-        'The model was exported with a quantization this llama.cpp runtime does not know.',
-      );
+      return 'Quantization type $fileType is newer than the app’s list. It may '
+          'still load — the runtime has the final say.';
     }
     return null;
   }
@@ -1357,14 +1306,34 @@ class AppStore extends ChangeNotifier {
   Future<void> importModel() async {
     if (busy) return;
     try {
+      // Accept a range of model extensions, not just `.gguf`. Some tools
+      // export with `.gguf.part`, `.gguf.tmp` or `.bin`/`.safetensors`
+      // names, and the picker filter was hiding perfectly loadable files.
       final result = await (testFilePicker ?? FilePicker.platform).pickFiles(
         type: FileType.custom,
-        allowedExtensions: ['gguf'],
-        allowMultiple: false,
+        allowedExtensions: const [
+          'gguf',
+          'gguf3',
+          'gguf2',
+          'ggml',
+          'bin',
+        ],
+        // Multiple selection lets the user import every shard of a split
+        // GGUF in one go; llama.cpp needs the whole set to load it.
+        allowMultiple: true,
         withData: false,
       );
-      final file = result?.files.firstOrNull;
-      if (file == null) return;
+      final files = result?.files ?? const <PlatformFile>[];
+      if (files.isEmpty) return;
+      final file = files.first;
+      // A split GGUF must be imported as a complete set of shards.
+      if (files.length == 1 && file.path != null) {
+        final siblings = await _splitSiblingsFor(file.path!);
+        if (siblings.isNotEmpty) {
+          await _importSplitShards(files, siblings);
+          return;
+        }
+      }
       if (file.size > 12 * 1024 * 1024 * 1024) {
         status =
             'Choose a GGUF under 12 GB. Tiny quantized models are recommended.';
@@ -1421,13 +1390,32 @@ class AppStore extends ChangeNotifier {
         await output.flush();
         await output.close();
         output = null;
+        // Accept the file and let llama.cpp decide what it can run.
+        //
+        // The only thing rejected here is a file that is not a GGUF container
+        // at all (wrong magic) or is too small to hold weights. Architecture,
+        // quantization and metadata completeness are deliberately NOT
+        // checked: an earlier version rejected any file whose architecture
+        // was missing from a hand-written list, which blocked valid `qwen35`
+        // and `gemma4` models before the runtime ever saw them.
         final info = await GgufHeader.read(temp);
-        if (info == null || info.magic != 'GGUF') {
-          throw const FormatException('This file is not a GGUF model.');
+        if (copied < GgufHeader.minimumBytes) {
+          throw FormatException(
+            'This file is only $copied bytes, too small to be a model. The '
+            'download or copy was interrupted — import it again.',
+          );
         }
-        if (info.architecture == null || info.architecture!.isEmpty) {
-          throw const FormatException(
-            'This GGUF file has no architecture metadata; it may be incomplete.',
+        if (info == null || info.magic != 'GGUF') {
+          // Spell out what was actually found so the user can tell a
+          // truncated download from a wrong file type.
+          final head = await _readHeadBytes(temp, 8);
+          final seen = head.isEmpty
+              ? 'an empty file'
+              : '“${_printable(head)}”';
+          throw FormatException(
+            'This file is not a GGUF model: it starts with $seen instead of '
+            'the GGUF header. If this is a split model, import every shard; '
+            'if it was just downloaded, download it again.',
           );
         }
         await File(temp).rename(target);
@@ -1456,6 +1444,129 @@ class AppStore extends ChangeNotifier {
       busy = false;
       notifyListeners();
     }
+  }
+
+  /// Finds the sibling shards of a split GGUF next to [path].
+  ///
+  /// llama.cpp loads a split model from its prefix and discovers the shards
+  /// itself, but every shard must already be in the same folder. When the
+  /// user picks one shard we look for the rest next to it and import them
+  /// together.
+  Future<List<String>> _splitSiblingsFor(String path) async {
+    final prefix = splitGgufPrefix(path);
+    final count = splitGgufShardCount(path);
+    if (prefix == null || count == null || count < 2) return const [];
+    final dir = Directory(p.dirname(path));
+    if (!dir.existsSync()) return const [];
+    final wanted = <String>{};
+    for (var i = 1; i <= count; i++) {
+      wanted.add('$prefix-${i.toString().padLeft(5, '0')}-of-${count.toString().padLeft(5, '0')}.gguf');
+    }
+    final found = <String>[];
+    try {
+      await for (final entity in dir.list()) {
+        if (entity is File && wanted.contains(p.basename(entity.path))) {
+          found.add(entity.path);
+        }
+      }
+    } catch (_) {
+      return const [];
+    }
+    // Only treat it as a split model when every shard is present.
+    if (found.length < count) return const [];
+    found.sort();
+    return found;
+  }
+
+  /// Imports every shard of a split GGUF, then loads the model.
+  Future<void> _importSplitShards(
+    List<PlatformFile> picked,
+    List<String> siblings,
+  ) async {
+    busy = true;
+    status = 'Importing ${siblings.length} GGUF shards…';
+    notifyListeners();
+    final modelDir = Directory(p.join(_support!.path, 'models'));
+    await modelDir.create(recursive: true);
+    var copied = 0;
+    for (final src in siblings) {
+      final name = p.basename(src);
+      final target = p.join(modelDir.path, name);
+      final temp = '$target.importing';
+      try {
+        final input = await File(src).open();
+        final output = await File(temp).open(mode: FileMode.write);
+        try {
+          const chunk = 2 * 1024 * 1024;
+          while (true) {
+            final bytes = await input.read(chunk);
+            if (bytes.isEmpty) break;
+            await output.writeFrom(bytes);
+            copied += bytes.length;
+          }
+        } finally {
+          await input.close();
+          await output.close();
+        }
+        await File(temp).rename(target);
+      } catch (_) {
+        if (await File(temp).exists()) await File(temp).delete();
+        rethrow;
+      }
+      status = 'Importing GGUF shards · ${(copied / 1048576).toStringAsFixed(0)} MB copied…';
+      notifyListeners();
+    }
+    busy = false;
+    await _scanModels();
+    // Load via the prefix; llama.cpp finds the shards itself.
+    final prefix = splitGgufPrefix(siblings.first);
+    final prefixName = prefix == null ? '' : p.basename(prefix);
+    final first = models
+        .where((m) => prefixName.isNotEmpty && m.path.endsWith(prefixName))
+        .firstOrNull;
+    if (first == null) {
+      status = 'Imported ${siblings.length} shards.';
+      notifyListeners();
+      return;
+    }
+    activeModel = first.path;
+    final info = first.info;
+    status =
+        'Imported ${siblings.length} shards (${info?.summary ?? p.basename(first.path)}). Loading it…';
+    modelState = 'Ready to load';
+    notifyListeners();
+    await loadModel();
+  }
+
+  /// Reads the first [n] bytes of a file, for diagnostics.
+  Future<List<int>> _readHeadBytes(String path, int n) async {
+    try {
+      final f = File(path);
+      if (!await f.exists()) return const [];
+      final raf = await f.open();
+      try {
+        final bytes = await raf.read(n);
+        return bytes;
+      } finally {
+        await raf.close();
+      }
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Renders bytes as printable text so a bad header can be shown to the
+  /// user instead of a wall of numbers.
+  static String _printable(List<int> bytes) {
+    final out = StringBuffer();
+    for (final b in bytes) {
+      if (b >= 0x20 && b < 0x7f) {
+        out.writeCharCode(b);
+      } else {
+        out.write('.');
+      }
+    }
+    return out.toString();
   }
 
   Future<void> removeModel(LocalModel model) async {
@@ -1644,6 +1755,10 @@ class AppStore extends ChangeNotifier {
     if (model?.problem != null) {
       throw FormatException('${model!.problem!.title}. ${model.problem!.reason}');
     }
+    // A split GGUF must be loaded by its *prefix*, not by an individual
+    // shard: llama.cpp discovers the remaining shards and the index file
+    // itself when given `model` for `model-00001-of-00003.gguf`.
+    final loadPath = splitGgufPrefix(path) ?? path;
     await _disposeLocal();
     final threadsUsed = effectiveThreads;
     final ctx = effectiveContext;
@@ -1655,7 +1770,7 @@ class AppStore extends ChangeNotifier {
       final engineHandle = await LlamaEngine.spawn(
         libraryPath: _nativeLibraryPath(),
         modelParams: ModelParams(
-          path: path,
+          path: loadPath,
           gpuLayers: layers,
           useMmap: true,
           useMlock: false,
@@ -1698,7 +1813,7 @@ class AppStore extends ChangeNotifier {
           final engineHandle = await LlamaEngine.spawn(
             libraryPath: _nativeLibraryPath(),
             modelParams: ModelParams(
-              path: path,
+              path: loadPath,
               gpuLayers: 0,
               useMmap: true,
               useMlock: false,

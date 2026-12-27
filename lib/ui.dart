@@ -2620,7 +2620,7 @@ class SettingsPage extends StatelessWidget {
                       ),
                       const SizedBox(width: 9),
                       Text(
-                        'VAMJOKE NEWS  /  1.2.0',
+                        'VAMJOKE NEWS  /  1.3.0',
                         style: TextStyle(
                           fontSize: 10,
                           color: cMuted(context),
@@ -3188,7 +3188,7 @@ class LocalModelsPage extends StatelessWidget {
                         ),
                         const SizedBox(height: 7),
                         Text(
-                          'Download a compatible quantized model below, or import a GGUF from your device. Supported families include Qwen, Gemma, Llama, Phi and Mistral, depending on the GGUF architecture and chat template.',
+                          'Download a compatible quantized model below, or import a GGUF from your device. Any GGUF the bundled runtime understands is accepted — Qwen, Gemma, Llama, Phi, Mistral and the other families it ships with.',
                           textAlign: TextAlign.center,
                           style: _tileSub(context),
                         ),
@@ -3248,6 +3248,11 @@ class LocalModelsPage extends StatelessWidget {
                             if (m.problem != null)
                               Text(
                                 m.problem!.reason,
+                                style: _tileSub(context).copyWith(fontSize: 11),
+                              )
+                            else if (m.note != null)
+                              Text(
+                                m.note!,
                                 style: _tileSub(context).copyWith(fontSize: 11),
                               )
                             else if (store.activeModel == m.path)

@@ -9,7 +9,7 @@ Android + Windows desktop, built with Flutter.
 - **Shows the source on every story** — each item carries its publisher (feed name, RSS `<source>` tag, or the publisher's domain) as a labelled chip in the feed, on cards, and in the story view.
 - **Topics you choose** — with suggested topics (local AI, gaming, free APIs, LLMs, and more) you can toggle on in one tap.
 - **Smart cache** — feeds are cached for 8 hours, kept in SQLite with a size bound and conditional requests, so refreshes are cheap on data and battery.
-- **Local GGUF models** — Qwen, Gemma, Llama, Phi, Mistral and friends run on-device through llama.cpp (`llama_cpp_dart`). CPU-only, small context by default, unloads when idle to keep the phone cool.
+- **Local GGUF models** — Qwen, Gemma, Llama, Phi, Mistral and friends run on-device through llama.cpp (`llama_cpp_dart`). Any GGUF the bundled runtime understands is accepted, including the newest families (`qwen35`, `qwen4`, `gemma4`) and split/sharded models. CPU-only, small context by default, unloads when idle to keep the phone cool.
 - **Online OpenAI-compatible API** — OpenAI, Groq, OpenRouter, Together, or a local Ollama endpoint, with presets and streaming.
 - **Offline chat** — a private conversation with your model, with the same provider switch.
 - **Night chess** — a small chess board where the model can pick its moves (with a built-in minimax fallback), so the game works even without a model.

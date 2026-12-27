@@ -149,12 +149,16 @@ void main() {
     expect(byName['tiny.gguf']!.problem!.title, isNotEmpty);
     expect(byName['good.gguf']!.usable, isTrue);
     expect(byName['good.gguf']!.info!.architecture, 'qwen2');
-    expect(byName['wrong.gguf']!.problem!.title, contains('madeuparch'));
+    // An architecture the runtime does not know is NOT a hard failure any
+    // more: llama.cpp has the final say, so the file stays loadable and the
+    // app only reports an advisory note. This is what used to wrongly block
+    // valid `qwen35` and `gemma4` models.
+    expect(byName['wrong.gguf']!.usable, isTrue);
+    expect(byName['wrong.gguf']!.problem, isNull);
+    expect(byName['wrong.gguf']!.note, contains('madeuparch'));
+    // A GGUF version the runtime cannot read is still worth flagging, but
+    // it is reported without blocking the import.
     expect(byName['future.gguf']!.problem!.title, contains('GGUF version'));
-    // Choosing a broken model surfaces the reason instead of pretending it is ready.
-    store.chooseModel(byName['wrong.gguf']!);
-    expect(store.modelState, contains('madeuparch'));
-    expect(store.engineSupport, contains('madeuparch'));
     store.disposeResources();
   });
 }

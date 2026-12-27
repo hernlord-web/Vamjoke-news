@@ -36,7 +36,12 @@ class GgufHeader {
   final int? fileType;
   final int? alignment;
 
-  bool get isGguf => magic == 'GGUF' && version >= 1 && version <= 4;
+  /// Whether the header looks like a GGUF the bundled runtime can read.
+  ///
+  /// The bundled llama.cpp build rejects GGUF v1 outright ("GGUFv1 is no
+  /// longer supported"), so v1 is not treated as valid here either. Versions
+  /// 2, 3 and 4 are accepted.
+  bool get isGguf => magic == 'GGUF' && version >= 2 && version <= 4;
 
   /// Files below this size cannot hold a real model (GGUF header alone is
   /// larger than this for every useful model, and a 1-byte "GGUF" file is a
@@ -302,4 +307,40 @@ class _Reader {
     offset += length;
     return value;
   }
+}
+
+/// Matches the shard naming llama.cpp uses for split GGUFs:
+/// `model-00001-of-00003.gguf`.
+final _splitShard = RegExp(r'^(.*)-(\d{5})-of-(\d{5})\.gguf$', caseSensitive: false);
+
+/// The path prefix llama.cpp expects for a split GGUF model.
+///
+/// llama.cpp loads a split model by passing the *prefix* (the file name with
+/// the `-00001-of-00003` suffix removed); it then discovers the shards and
+/// the index file itself. Passing a single shard directly fails with
+/// "failed to open GGUF file".
+///
+/// Returns `null` when [path] is not a split shard.
+String? splitGgufPrefix(String path) {
+  final fileName = path.split(RegExp(r'[/\\]')).last;
+  final m = _splitShard.firstMatch(fileName);
+  if (m == null) return null;
+  final dir = path.substring(0, path.length - fileName.length);
+  return '$dir${m.group(1)}';
+}
+
+/// The shard index encoded in a split GGUF file name (`1` for `-00001-of-`).
+int? splitGgufShardIndex(String path) {
+  final fileName = path.split(RegExp(r'[/\\]')).last;
+  final m = _splitShard.firstMatch(fileName);
+  if (m == null) return null;
+  return int.tryParse(m.group(2)!);
+}
+
+/// The total shard count encoded in a split GGUF file name.
+int? splitGgufShardCount(String path) {
+  final fileName = path.split(RegExp(r'[/\\]')).last;
+  final m = _splitShard.firstMatch(fileName);
+  if (m == null) return null;
+  return int.tryParse(m.group(3)!);
 }
