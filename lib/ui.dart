@@ -2620,7 +2620,7 @@ class SettingsPage extends StatelessWidget {
                       ),
                       const SizedBox(width: 9),
                       Text(
-                        'VAMJOKE NEWS  /  1.0.0',
+                        'VAMJOKE NEWS  /  1.2.0',
                         style: TextStyle(
                           fontSize: 10,
                           color: cMuted(context),
