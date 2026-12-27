@@ -374,7 +374,17 @@ class AppStore extends ChangeNotifier {
         lower.contains('load model failed')) {
       return 'llama.cpp could not load this GGUF. The file may be corrupt, an unsupported architecture, or this device is low on memory.';
     }
-    if (lower.contains('failed to open') || lower.contains('no such file')) {
+    if (lower.contains('failed to open')) {
+      // The library loader reports "failed to open <path>" when libllama.so
+      // or one of its ggml backends cannot be loaded. A missing GGUF file
+      // surfaces as "no such file" (handled below) or "failed to open gguf".
+      if (RegExp(r'lib(llama|ggml)[^\\s]*\.(so|dll|dylib)').hasMatch(lower)) {
+        return 'The llama.cpp runtime library could not be loaded on this device. '
+            'If you built with a GPU/DSP AAR, try the CPU-only build.';
+      }
+      return 'The GGUF file could not be opened. Import it again from the Local models page.';
+    }
+    if (lower.contains('no such file')) {
       return 'The GGUF file could not be opened. Import it again from the Local models page.';
     }
     if (lower.contains('failed to create context') ||

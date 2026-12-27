@@ -33,6 +33,14 @@ For Windows, the llama.cpp runtime DLL (`windows/runtime/llama.dll`) is copied n
 Signed release builds are attached to [GitHub Releases](https://github.com/hernlord-web/Vamjoke-news/releases):
 an Android APK and a Windows zip/exe.
 
+### 1.4.1
+
+Android release builds now use the CPU-only llama.cpp runtime. The previous
+1.4.0 APK was built against a Hexagon/OpenCL AAR that hard-linked GPU/DSP
+backends; on phones without matching drivers the runtime failed to load and
+valid GGUF models showed "The GGUF file could not be opened". CPU-only loading
+works on every arm64 Android device.
+
 ### 1.4.0
 
 Local GGUF models now import reliably and are actually used:
