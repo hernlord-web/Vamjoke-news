@@ -1,7 +1,7 @@
 name: vamjoke_news
 description: Offline-first news, private local AI and a small chess game, inspired by Horizon.
 publish_to: none
-version: 1.4.2+7
+version: 1.5.0+8
 
 environment:
   sdk: ^3.10.0
@@ -30,6 +30,11 @@ flutter:
   uses-material-design: true
   assets:
     - assets/vamjoke-logo.png
+    # SQLite 3.50.4 compiled from the official amalgamation: arm64 libsqlite3.so
+    # for Android and sqlite3.dll for Windows. package:sqlite3 has no native
+    # library of its own and Android has no public libsqlite3 to dlopen.
+    - assets/sqlite/libsqlite3.so
+    - assets/sqlite/sqlite3.dll
 
 # The default llama_cpp_dart AAR is CPU-only and works on every arm64
 # Android device. The Hexagon/OpenCL AAR in native/ can be opted into at

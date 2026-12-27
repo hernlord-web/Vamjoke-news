@@ -17,6 +17,7 @@ import 'chess.dart';
 import 'domain.dart';
 import 'gguf.dart';
 import 'runtime_arch.dart';
+import 'sqlite_bundle.dart';
 export 'gguf.dart';
 
 class ModelProblem {
@@ -207,6 +208,18 @@ class AppStore extends ChangeNotifier {
         await _cache!.create(recursive: true);
       } catch (_) {
         _cache = _support;
+      }
+      // Android/Windows have no system SQLite: load the copy bundled as an
+      // asset first (without it every launch failed with "Failed to load
+      // dynamic library libsqlite3.so" and no feed could ever load).
+      final bundled = await BundledSqlite.ensureLoaded(_support!);
+      if (Platform.isAndroid || Platform.isWindows) {
+        if (!bundled) {
+          throw StateError(
+            'The SQLite database library could not be loaded'
+            '${BundledSqlite.lastError == null ? '' : ': ${BundledSqlite.lastError}'}',
+          );
+        }
       }
       _db = sqlite3.open(p.join(_support!.path, 'vamjoke.db'));
       _db!.execute(
@@ -2055,7 +2068,7 @@ class AppStore extends ChangeNotifier {
     _idleTimer?.cancel();
     if (!batterySafe) return;
     _idleTimer = Timer(const Duration(seconds: 150), () {
-      if (!generating && provider == 'local') unloadModel();
+      if (!generating && _preferLocal) unloadModel();
     });
   }
 
@@ -2315,9 +2328,13 @@ class AppStore extends ChangeNotifier {
       throw const FormatException(
         'Another response is still generating. Stop it first.',
       );
+    // Priority: an uploaded local GGUF always wins. The online API is only
+    // used when no usable local model is installed (or nothing is installed
+    // and the user explicitly picked the API provider).
+    final useLocal = _preferLocal;
     // Validate the configuration *before* entering the busy state so a missing
     // key or model name fails instantly instead of flashing "generating".
-    if (provider == 'local') {
+    if (useLocal) {
       if (activeModel == null || !File(activeModel!).existsSync())
         throw const FormatException(
           'Import and select a GGUF model in Settings first.',
@@ -2341,11 +2358,10 @@ class AppStore extends ChangeNotifier {
     generating = true;
     stopRequested = false;
     _pending.clear();
-    streamStatus =
-        provider == 'local' ? 'Thinking locally…' : 'Contacting provider…';
+    streamStatus = useLocal ? 'Thinking locally…' : 'Contacting provider…';
     notifyListeners();
     try {
-      if (provider == 'local') {
+      if (useLocal) {
         final text = await _localComplete(
           prompt,
           purpose: purpose,
@@ -2546,16 +2562,40 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Whether a chatbot is configured (local GGUF or online provider).
-  bool get aiConfigured => provider == 'local'
-      ? activeModel != null
+  /// Whether an uploaded GGUF model is available (first priority for every
+  /// AI feature: chat, horizon brief, chess).
+  bool get hasLocalModel {
+    final path = _localPath;
+    return path != null && File(path).existsSync();
+  }
+
+  /// Whether AI features currently run on the uploaded GGUF (true) or fall
+  /// back to the online API (false).
+  bool get usesLocalAi => _preferLocal;
+
+  /// The GGUF path to use: the selected model if usable, otherwise the first
+  /// usable one that is installed.
+  String? get _localPath {
+    if (activeModel != null && File(activeModel!).existsSync()) return activeModel;
+    final usable = models.where((m) => m.problem == null);
+    return usable.isEmpty ? null : usable.first.path;
+  }
+
+  /// Local GGUF wins whenever one is uploaded; otherwise the online provider
+  /// (when configured).
+  bool get _preferLocal => hasLocalModel || provider == 'local';
+
+  /// Whether a chatbot is configured (local GGUF, or online API as fallback).
+  bool get aiConfigured => _preferLocal
+      ? hasLocalModel
       : apiKey.isNotEmpty && apiUrl.isNotEmpty && apiModel.isNotEmpty;
 
   /// Makes sure a usable local model is selected and loaded, loading the
   /// first usable one if none was chosen yet. Returns when the model is
   /// loaded (or failed to load; the caller's next step reports the error).
+  /// Only when no GGUF is installed may the online API be used instead.
   Future<void> ensureModelReady() async {
-    if (provider != 'local') return;
+    if (!hasLocalModel) return;
     if (activeModel == null) {
       final usable = models.where((m) => m.problem == null).toList();
       if (usable.isEmpty) return;

@@ -1001,7 +1001,7 @@ class _ConnectionBadge extends StatelessWidget {
   final VoidCallback onTap;
   @override
   Widget build(BuildContext context) {
-    final local = store.provider == 'local';
+    final local = store.usesLocalAi;
     final text = local ? 'On-device AI' : 'Online AI';
     return Tooltip(
       message: 'Choose your AI provider',
@@ -1535,7 +1535,7 @@ class _ChatPageState extends State<ChatPage> {
     // Make sure the selected model is ready before asking: the model may
     // have been unloaded while idle, and a first question should load it
     // instead of failing with "import a model".
-    final ready = store.provider == 'local' && store.activeModel == null
+    final ready = store.usesLocalAi && store.activeModel == null
         ? store.ensureModelReady()
         : Future<void>.value();
     ready
@@ -1563,13 +1563,12 @@ class _ChatPageState extends State<ChatPage> {
 
   @override
   Widget build(BuildContext context) {
-    final local = store.provider == 'local';
-    final canGenerate = local
-        ? store.activeModel != null ||
-              store.models.where((m) => m.problem == null).isNotEmpty
-        : store.apiKey.isNotEmpty &&
-              store.apiUrl.isNotEmpty &&
-              store.apiModel.isNotEmpty;
+    final local = store.usesLocalAi;
+    final canGenerate = store.hasLocalModel ||
+        (!local &&
+            store.apiKey.isNotEmpty &&
+            store.apiUrl.isNotEmpty &&
+            store.apiModel.isNotEmpty);
     return SafeArea(
       bottom: false,
       child: Center(
@@ -2060,9 +2059,9 @@ class ChessPage extends StatelessWidget {
                         ),
                         const SizedBox(height: 10),
                         Text(
-                          store.provider == 'local' && store.activeModel != null
+                          store.hasLocalModel
                               ? 'Your GGUF model picks each move from the legal move list. If the model cannot answer or suggests something illegal, a small built-in engine plays instead.'
-                              : store.provider == 'online' && store.aiConfigured
+                              : !store.usesLocalAi && store.aiConfigured
                               ? 'Your online model picks each move from the legal move list. If it cannot answer or suggests something illegal, a small built-in engine plays instead.'
                               : 'Import a GGUF model or connect an online model in Settings to let the AI pick the moves. Until then a small built-in engine plays.',
                           style: TextStyle(
@@ -2446,7 +2445,7 @@ class SettingsPage extends StatelessWidget {
                           leading: const _TileIcon(Icons.auto_awesome_outlined),
                           title: Text('AI engine', style: _tileTitle(context)),
                           subtitle: Text(
-                            store.provider == 'local'
+                            store.usesLocalAi
                                 ? 'On-device GGUF · offline after model download'
                                 : 'Online · OpenAI-compatible chat completions',
                             style: _tileSub(context),
@@ -2788,7 +2787,7 @@ class SettingsPage extends StatelessWidget {
                       ),
                       const SizedBox(width: 9),
                       Text(
-                        'VAMJOKE NEWS  /  1.4.2',
+                        'VAMJOKE NEWS  /  1.5.0',
                         style: TextStyle(
                           fontSize: 10,
                           color: cMuted(context),
@@ -2996,11 +2995,11 @@ class ModelPickerPage extends StatelessWidget {
               ),
               const SizedBox(height: 10),
               _ChoiceCard(
-                selected: store.provider == 'local',
+                selected: store.usesLocalAi,
                 icon: Icons.memory_rounded,
                 title: 'Local GGUF',
                 subtitle:
-                    'Use llama.cpp on your device. News collection and news reading need no model; downloads and feed requests use the internet.',
+                    'Use llama.cpp on your device. This is always preferred: an uploaded GGUF wins over any API key. News collection and reading need no model.',
                 color: cMint(context),
                 onTap: () {
                   store.updateConfig(provider: 'local');
@@ -3023,11 +3022,12 @@ class ModelPickerPage extends StatelessWidget {
               ),
               const SizedBox(height: 10),
               _ChoiceCard(
-                selected: store.provider == 'online',
+                selected: !store.usesLocalAi && store.provider == 'online',
                 icon: Icons.cloud_outlined,
                 title: 'OpenAI-compatible API',
-                subtitle:
-                    'Use the same chat, summaries and optional chess move selection with a compatible online endpoint. Requests and billing are controlled by your provider.',
+                subtitle: store.hasLocalModel
+                    ? 'Fallback only: a local GGUF is uploaded, so the online API is not used while it is available. Remove the GGUF to fall back to this API.'
+                    : 'Fallback when no GGUF is uploaded. Used for chat, summaries and chess with a compatible online endpoint.',
                 color: cViolet(context),
                 onTap: () => store.updateConfig(provider: 'online'),
               ),

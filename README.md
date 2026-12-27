@@ -33,6 +33,21 @@ For Windows, the llama.cpp runtime DLL (`windows/runtime/llama.dll`) is copied n
 Signed release builds are attached to [GitHub Releases](https://github.com/hernlord-web/Vamjoke-news/releases):
 an Android APK and a Windows zip/exe.
 
+### 1.5.0
+
+- **Android crash fixed.** The app no longer fails at launch with
+  "Failed to load dynamic library libsqlite3.so": SQLite 3.50.4 is compiled
+  from the official source (arm64 `libsqlite3.so` + Windows `sqlite3.dll`)
+  and shipped as an app asset, loaded before the database opens. Feeds,
+  topics (including Gaming) and saved settings now load on a fresh install.
+- **GGUF is always first.** An uploaded local model now takes priority for
+  chat, the AI horizon brief and chess, even if an online API is also
+  configured. The online API is only used as a fallback when no GGUF is
+  installed.
+- **Verified feeds.** Live feed sync was simulated end to end: Gaming,
+  Free API and Local AI each returned ~35 stories and the Gaming tab showed
+  them.
+
 ### 1.4.2
 
 - **News refreshes again.** "Sync now" (and the empty-state Sync button) always
